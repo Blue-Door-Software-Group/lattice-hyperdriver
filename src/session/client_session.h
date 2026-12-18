@@ -22,6 +22,9 @@ struct ClientOptions {
     int port = 47800;
     std::string pin, token;
     std::string output;            // Wayland output name ("" = first)
+    // screen capture back end: "auto" (the compositor's ext-image-copy-capture, else the desktop portal), "wlr",
+    // "portal" (xdg-desktop-portal ScreenCast + PipeWire: GNOME, KDE)
+    std::string capture = "auto";
     double auto_resume_s = 3.0;    // after an override, resume once the user has been idle this long (<= 0: never)
     std::string client_name = "hyperdriver-client";
     PolicyConfig policy;           // limits, confirm-before-act categories, window deny list (D9)
