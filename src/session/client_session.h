@@ -13,6 +13,8 @@
 #include <array>
 #include <vector>
 
+#include "session/action_policy.h"
+
 namespace hd {
 
 struct ClientOptions {
@@ -22,6 +24,8 @@ struct ClientOptions {
     std::string output;            // Wayland output name ("" = first)
     double auto_resume_s = 3.0;    // after an override, resume once the user has been idle this long (<= 0: never)
     std::string client_name = "hyperdriver-client";
+    PolicyConfig policy;           // limits, confirm-before-act categories, window deny list (D9)
+    double confirm_timeout_s = 60; // an unanswered confirmation is declined after this long
 };
 
 struct ClientStats {
@@ -38,6 +42,9 @@ public:
     std::function<void(const std::string& name, double fx, double fy, const std::string& status)> on_action;
     // what speech recognition heard (final: the utterance ended and went to the agent)
     std::function<void(const std::string& text, bool final)> on_transcript;
+    // confirm-before-act: an action waits for the user's approval (open), or the question is over (!open: answered,
+    // timed out or stopped). Answer with Confirm(id, approve).
+    std::function<void(uint64_t id, const std::string& what, const std::string& reason, bool open)> on_confirm;
 
     explicit ClientSession(ClientOptions o);
     ~ClientSession();
@@ -57,6 +64,15 @@ public:
     // Regions of the captured output (fractions 0..1: x, y, w, h) blanked in every frame before it is sent: the
     // client's own overlay, so the model never reads it (FR-C-26).
     void SetMasks(std::vector<std::array<double, 4>> masks);
+    // The user's answer to an on_confirm question. Answering also hands control back after an override (reaching
+    // for Allow / Deny is the user's own input, not taking over).
+    void Confirm(uint64_t id, bool approve);
+    void SetPolicy(PolicyConfig p);
+    // The client's own UI has keyboard focus (the user is typing in it): input actions are not run meanwhile, so
+    // the agent's keys can never operate the client itself (or send words as the user's).
+    void SetUiFocused(bool focused);
+    // whether the window deny list can be enforced here (the compositor tells which window has focus)
+    [[nodiscard]] bool FocusKnown() const;
     void Stop();                   // bye, release inputs, join
     [[nodiscard]] bool Running() const { return running_.load(); }
     [[nodiscard]] const ClientStats& Stats() const { return stats_; }

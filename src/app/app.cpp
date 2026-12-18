@@ -9,8 +9,11 @@
 #include <QDir>
 #include <QFile>
 #include <QFormLayout>
+#include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QJsonArray>
+#include <QKeyEvent>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -20,6 +23,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScreen>
+#include <QSocketNotifier>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QTimer>
@@ -31,6 +35,11 @@
 #include <LayerShellQt/Window>
 #endif
 
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <csignal>
+#include <cstdio>
 #include <memory>
 
 #include "session/client_session.h"
@@ -49,6 +58,19 @@ bool LayerShell() {
 struct Settings {
     QString host = "127.0.0.1", pin, token, output;
     int port = 47800;
+    // safety (D9): confirm-before-act categories, window deny list, limits
+    QStringList confirm{"send", "delete"}, deny_windows;
+    double max_actions_per_s = 10;
+    int max_type_chars = 400;
+    hd::PolicyConfig Policy() const {
+        hd::PolicyConfig p;
+        for (const auto& c : confirm) p.confirm.insert(c.toStdString());
+        for (const auto& d : deny_windows)
+            if (!d.trimmed().isEmpty()) p.deny_windows.push_back(d.trimmed().toStdString());
+        p.max_actions_per_s = max_actions_per_s;
+        p.max_type_chars = static_cast<size_t>(max_type_chars);
+        return p;
+    }
     static QString Path() {
         return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/lattice-hyperdriver/client.json";
     }
@@ -61,12 +83,28 @@ struct Settings {
         pin = o.value("pin").toString();
         token = o.value("token").toString();
         output = o.value("output").toString();
+        if (o.contains("confirm")) {
+            confirm.clear();
+            for (const auto& v : o.value("confirm").toArray()) confirm << v.toString();
+        }
+        deny_windows.clear();
+        for (const auto& v : o.value("deny_windows").toArray()) deny_windows << v.toString();
+        max_actions_per_s = o.value("max_actions_per_s").toDouble(max_actions_per_s);
+        max_type_chars = o.value("max_type_chars").toInt(max_type_chars);
     }
     void Save() const {
         QDir().mkpath(QFileInfo(Path()).absolutePath());
         QFile f(Path());
         if (!f.open(QIODevice::WriteOnly)) return;
-        f.write(QJsonDocument(QJsonObject{{"host", host}, {"port", port}, {"pin", pin}, {"token", token}, {"output", output}})
+        f.write(QJsonDocument(QJsonObject{{"host", host},
+                                          {"port", port},
+                                          {"pin", pin},
+                                          {"token", token},
+                                          {"output", output},
+                                          {"confirm", QJsonArray::fromStringList(confirm)},
+                                          {"deny_windows", QJsonArray::fromStringList(deny_windows)},
+                                          {"max_actions_per_s", max_actions_per_s},
+                                          {"max_type_chars", max_type_chars}})
                     .toJson());
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);  // the token is a secret
     }
@@ -75,6 +113,7 @@ struct Settings {
 QColor StateColor(const QString& s) {
     if (s == "acting") return QColor(255, 170, 40);
     if (s == "paused") return QColor(120, 160, 255);
+    if (s == "confirming") return QColor(190, 110, 230);
     if (s == "stopped" || s == "disconnected") return QColor(220, 70, 70);
     return QColor(90, 200, 120);  // watching
 }
@@ -111,6 +150,7 @@ public:
         show();
     }
     void SetState(const QString& s) {
+        std::fprintf(stderr, "state: %s\n", s.toUtf8().constData());
         state_ = s;
         update();
     }
@@ -184,6 +224,38 @@ public:
         f->addRow("Certificate SHA-256", pin_);
         f->addRow("Token", token_);
         f->addRow("Screen (output)", output_);
+        auto* sep = new QLabel("<b>Safety</b>");
+        f->addRow(sep);
+        struct Cat {
+            const char* key;
+            const char* label;
+        };
+        static const Cat kCats[] = {{"type", "Typing anything"},
+                                    {"send", "Sending (Enter)"},
+                                    {"delete", "Deleting (Delete key)"},
+                                    {"shortcut", "Keyboard shortcuts"},
+                                    {"all", "Every action"}};
+        auto* cats = new QVBoxLayout();
+        for (const auto& c : kCats) {
+            auto* cb = new QCheckBox(c.label);
+            cb->setChecked(s->confirm.contains(c.key));
+            cb->setProperty("key", c.key);
+            cats->addWidget(cb);
+            cats_.push_back(cb);
+        }
+        f->addRow("Ask me before", cats);
+        deny_ = new QLineEdit(s->deny_windows.join(", "));
+        deny_->setPlaceholderText("e.g. keepassxc, bank");
+        deny_->setToolTip("The agent may not act while a window whose app or title contains one of these has focus");
+        f->addRow("Never act in windows", deny_);
+        rate_ = new QDoubleSpinBox();
+        rate_->setRange(1, 50);
+        rate_->setValue(s->max_actions_per_s);
+        f->addRow("Max actions per second", rate_);
+        chars_ = new QSpinBox();
+        chars_->setRange(1, 10000);
+        chars_->setValue(s->max_type_chars);
+        f->addRow("Max characters per typing", chars_);
         auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         f->addRow(bb);
         connect(bb, &QDialogButtonBox::accepted, this, [this]() {
@@ -192,6 +264,14 @@ public:
             s_->pin = pin_->text().trimmed();
             s_->token = token_->text().trimmed();
             s_->output = output_->text().trimmed();
+            s_->confirm.clear();
+            for (auto* cb : cats_)
+                if (cb->isChecked()) s_->confirm << cb->property("key").toString();
+            s_->deny_windows.clear();
+            for (const auto& d : deny_->text().split(',', Qt::SkipEmptyParts))
+                if (!d.trimmed().isEmpty()) s_->deny_windows << d.trimmed();
+            s_->max_actions_per_s = rate_->value();
+            s_->max_type_chars = chars_->value();
             s_->Save();
             accept();
         });
@@ -200,8 +280,10 @@ public:
 
 private:
     Settings* s_;
-    QLineEdit *host_, *pin_, *token_, *output_;
-    QSpinBox* port_;
+    QLineEdit *host_, *pin_, *token_, *output_, *deny_;
+    QSpinBox *port_, *chars_;
+    QDoubleSpinBox* rate_;
+    std::vector<QCheckBox*> cats_;
 };
 
 // ---- the panel ----
@@ -220,6 +302,7 @@ public:
         state_ = new QLabel("disconnected");
         connect_ = new QPushButton("Connect");
         auto* gear = new QPushButton("Settings…");
+        for (QWidget* w : std::initializer_list<QWidget*>{connect_, gear}) w->setFocusPolicy(Qt::NoFocus);
         top->addWidget(state_, 1);
         top->addWidget(gear);
         top->addWidget(connect_);
@@ -239,6 +322,8 @@ public:
         mic_ = new QPushButton("Mic");
         mic_->setCheckable(true);
         mic_->setToolTip("Speak to the agent (speech is transcribed by the backend)");
+        // only the instruction field takes keyboard focus: keys the agent sends can never press a panel button
+        for (QWidget* w : std::initializer_list<QWidget*>{send, carry_, stop, watch_, mic_}) w->setFocusPolicy(Qt::NoFocus);
         ctl->addWidget(mic_);
         ctl->addWidget(carry_);
         ctl->addWidget(stop);
@@ -249,6 +334,32 @@ public:
         heard_->setWordWrap(true);
         heard_->setStyleSheet("QLabel { color: #555; font-style: italic; }");
         v->addWidget(heard_);
+        confirm_box_ = new QFrame();
+        confirm_box_->setFrameShape(QFrame::StyledPanel);
+        confirm_box_->setStyleSheet("QFrame { background: #f3e8fb; border: 1px solid #b06ee6; border-radius: 4px; }"
+                                    "QLabel { border: none; }");
+        auto* cb = new QVBoxLayout(confirm_box_);
+        confirm_what_ = new QLabel();
+        confirm_what_->setWordWrap(true);
+        confirm_what_->setStyleSheet("QLabel { font-weight: bold; }");
+        confirm_why_ = new QLabel();
+        confirm_why_->setWordWrap(true);
+        confirm_why_->setStyleSheet("QLabel { color: #555; font-size: 11px; }");
+        auto* cbb = new QHBoxLayout();
+        auto* allow = new QPushButton("Allow");
+        auto* deny = new QPushButton("Deny");
+        allow->setFocusPolicy(Qt::NoFocus);  // keys the agent sends must never press these
+        deny->setFocusPolicy(Qt::NoFocus);
+        cbb->addStretch(1);
+        cbb->addWidget(deny);
+        cbb->addWidget(allow);
+        cb->addWidget(confirm_what_);
+        cb->addWidget(confirm_why_);
+        cb->addLayout(cbb);
+        confirm_box_->hide();
+        v->addWidget(confirm_box_);
+        connect(allow, &QPushButton::clicked, this, [this]() { Answer(true); });
+        connect(deny, &QPushButton::clicked, this, [this]() { Answer(false); });
         say_ = new QLabel();
         say_->setWordWrap(true);
         say_->setMinimumHeight(40);
@@ -263,11 +374,17 @@ public:
         hint_->setStyleSheet("QLabel { color: gray; font-size: 11px; }");
         v->addWidget(hint_);
 
-        connect(gear, &QPushButton::clicked, this, [this]() { SettingsDialog(&settings_, this).exec(); });
+        connect(gear, &QPushButton::clicked, this, [this]() {
+            SettingsDialog(&settings_, this).exec();
+            ReleaseKeyboard();
+            if (session_) session_->SetPolicy(settings_.Policy());
+        });
         connect(connect_, &QPushButton::clicked, this, [this]() { session_ ? Disconnect() : Connect(); });
         connect(send, &QPushButton::clicked, this, [this]() { Send(); });
+        text_->installEventFilter(this);
         connect(text_, &QLineEdit::returnPressed, this, [this]() { Send(); });
         connect(carry_, &QPushButton::clicked, this, [this]() {
+            ReleaseKeyboard();
             if (session_) session_->Resume();
         });
         connect(stop, &QPushButton::clicked, this, [this]() {
@@ -275,6 +392,7 @@ public:
             Disconnect();
         });
         connect(mic_, &QPushButton::toggled, this, [this](bool on) {
+            ReleaseKeyboard();
             if (!session_) {
                 mic_->setChecked(false);
                 return;
@@ -288,8 +406,15 @@ public:
             }
         });
         connect(watch_, &QCheckBox::toggled, this, [this](bool on) {
+            ReleaseKeyboard();
             if (session_) session_->SetWatchOnly(on);
             Log(on ? "watch only: the agent will not act" : "the agent may act");
+        });
+        // the agent's keys must never reach this app: tell the session whenever one of our windows has the keyboard
+        connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow* w) {
+            ui_focused_ = w != nullptr;
+            std::fprintf(stderr, "keyboard focus: %s\n", w ? w->title().toUtf8().constData() : "(not ours)");
+            if (session_) session_->SetUiFocused(ui_focused_);
         });
         poll_.setInterval(200);
         connect(&poll_, &QTimer::timeout, this, [this]() { Poll(); });
@@ -310,7 +435,7 @@ public:
 
     void Place() {
         winId();
-        const QSize sz(440, 380);
+        const QSize sz(440, 460);
         if (LayerShell()) {
 #ifdef HD_LAYER_SHELL
             auto* lw = LayerShellQt::Window::get(windowHandle());
@@ -318,7 +443,7 @@ public:
             lw->setAnchors(LayerShellQt::Window::Anchors(LayerShellQt::Window::AnchorBottom | LayerShellQt::Window::AnchorRight));
             lw->setMargins(QMargins(0, 0, 12, 12));
             lw->setExclusiveZone(0);
-            lw->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityOnDemand);
+            lw->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);  // see SetKeyboard
             lw->setScope("hyperdriver-panel");
 #endif
         }
@@ -336,8 +461,12 @@ public:
     }
 
 private:
-    void Log(const QString& m) { log_->appendPlainText(m); }
+    void Log(const QString& m) {
+        log_->appendPlainText(m);
+        std::fprintf(stderr, "%s\n", m.toUtf8().constData());  // the same lines on stderr, for diagnostics
+    }
     void SetState(const QString& s) {
+        std::fprintf(stderr, "state: %s\n", s.toUtf8().constData());
         state_->setText(s);
         ov_->SetState(s);
         carry_->setEnabled(s == "paused");
@@ -356,6 +485,7 @@ private:
         o.output = settings_.output.toStdString();
         o.auto_resume_s = 0;  // the user hands control back with "Carry on"
         o.client_name = "hyperdriver-app";
+        o.policy = settings_.Policy();
         session_ = std::make_unique<hd::ClientSession>(o);
         auto* self = this;
         session_->on_log = [self](const std::string& m) {
@@ -377,6 +507,20 @@ private:
                 if (done) self->Log("agent: " + QString::fromStdString(t));
             }, Qt::QueuedConnection);
         };
+        session_->on_confirm = [self](uint64_t id, const std::string& what, const std::string& why, bool open) {
+            QMetaObject::invokeMethod(self, [self, id, what, why, open]() {
+                if (!open) {
+                    if (self->confirm_id_ == id) self->confirm_id_ = 0, self->confirm_box_->hide();
+                    if (!why.empty()) self->Log("not done: " + QString::fromStdString(what) + " (" + QString::fromStdString(why) + ")");
+                    return;
+                }
+                self->confirm_id_ = id;
+                self->confirm_what_->setText("Allow the agent to " + QString::fromStdString(what) + "?");
+                self->confirm_why_->setText("Asking because: " + QString::fromStdString(why));
+                self->confirm_box_->show();
+                self->raise();
+            }, Qt::QueuedConnection);
+        };
         std::string err;
         SetState("connecting");
         if (!session_->Start(&err)) {
@@ -386,6 +530,9 @@ private:
             return;
         }
         session_->SetWatchOnly(watch_->isChecked());
+        session_->SetUiFocused(ui_focused_);
+        if (!settings_.deny_windows.isEmpty() && !session_->FocusKnown())
+            Log("note: this desktop does not say which window has focus, so the window deny list cannot be enforced");
         connect_->setText("Disconnect");
         SetState("watching");
     }
@@ -394,6 +541,8 @@ private:
         if (!session_) return;
         session_->Stop();
         session_.reset();
+        confirm_id_ = 0;
+        confirm_box_->hide();
         mic_->setChecked(false);
         heard_->clear();
         connect_->setText("Connect");
@@ -405,9 +554,50 @@ private:
         if (t.isEmpty()) return;
         if (!session_) Connect();
         if (!session_) return;
+        session_->Resume();  // typing the instruction was the user's own input; sending it hands control back
         session_->SendText(t.toStdString());
         Log("you: " + t);
         text_->clear();
+        ReleaseKeyboard();
+    }
+
+    // Keyboard focus is the panel's only while the user types an instruction (ADR D9: the agent's keys must never
+    // reach the client). Layer surfaces: no keyboard by default; a click in the instruction field takes it at once
+    // (exclusive); sending, Escape or the pointer leaving the panel gives it back to the window below.
+    void SetKeyboard(bool take) {
+#ifdef HD_LAYER_SHELL
+        if (!LayerShell() || !windowHandle()) return;
+        if (take == kbd_) return;
+        kbd_ = take;
+        LayerShellQt::Window::get(windowHandle())
+            ->setKeyboardInteractivity(take ? LayerShellQt::Window::KeyboardInteractivityExclusive
+                                            : LayerShellQt::Window::KeyboardInteractivityNone);
+        update();
+        if (take) text_->setFocus();
+#else
+        (void)take;
+#endif
+    }
+    void ReleaseKeyboard() { SetKeyboard(false); }
+
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (o == text_ && e->type() == QEvent::MouseButtonPress) SetKeyboard(true);
+        if (o == text_ && e->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(e)->key() == Qt::Key_Escape)
+            SetKeyboard(false);
+        return QWidget::eventFilter(o, e);
+    }
+    void leaveEvent(QEvent* e) override {
+        SetKeyboard(false);
+        QWidget::leaveEvent(e);
+    }
+
+    void Answer(bool approve) {
+        ReleaseKeyboard();
+        if (!session_ || !confirm_id_) return;
+        session_->Confirm(confirm_id_, approve);
+        Log(QString(approve ? "allowed: " : "denied: ") + confirm_what_->text());
+        confirm_id_ = 0;
+        confirm_box_->hide();
     }
 
     void Poll() {
@@ -428,6 +618,11 @@ private:
     QLabel *state_, *say_, *hint_, *heard_;
     QPushButton *connect_, *carry_, *mic_;
     QCheckBox* watch_;
+    QFrame* confirm_box_;
+    QLabel *confirm_what_, *confirm_why_;
+    uint64_t confirm_id_ = 0;
+    bool ui_focused_ = false;
+    bool kbd_ = false;  // the panel holds keyboard interactivity (layer shell)
     QLineEdit* text_;
     QPlainTextEdit* log_;
     QTimer poll_;
@@ -435,8 +630,21 @@ private:
 
 }  // namespace
 
+// SIGINT / SIGTERM quit the app normally, so the session ends with a bye and releases held inputs
+int g_sig_fd[2] = {-1, -1};
+void OnSignal(int) {
+    const char c = 1;
+    (void)!write(g_sig_fd[1], &c, 1);
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, g_sig_fd) == 0) {
+        auto* sn = new QSocketNotifier(g_sig_fd[0], QSocketNotifier::Read, &app);
+        QObject::connect(sn, &QSocketNotifier::activated, &app, []() { QCoreApplication::quit(); });
+        std::signal(SIGINT, OnSignal);
+        std::signal(SIGTERM, OnSignal);
+    }
     app.setApplicationName("hyperdriver");
     Overlay ov;
     ov.Place();

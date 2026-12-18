@@ -3,7 +3,7 @@
 The desktop client of Lattice Hyperdriver: it shows the agent the screen and executes its mouse and keyboard
 actions. The backend (`lattice_hyperdriver`) runs in [Lattice](https://github.com/Blue-Door-Software-Group/lattice).
 
-Status: R2 in progress.
+Status: R2 (client), R3 (voice) and R4 safety rules built; see the open pull requests.
 
 - `hyperdriver`: the desktop app. A panel docked bottom-right (connect, instructions, **Carry on**, **Stop**, **Watch
   only**, what the agent says, activity log) and a click-through overlay (agent state, narration and questions). On
@@ -14,7 +14,20 @@ Status: R2 in progress.
   `--audio-file F.wav` plays a 16 kHz mono WAV as the microphone for tests).
 - Voice: the **Mic** button streams the default PipeWire microphone (16 kHz mono) to the backend, which transcribes
   it (sherpa-onnx); what it heard is shown live, and the agent acts when you finish a sentence.
+- Safety (Settings → Safety; CLI flags in `src/app/cli.cpp`):
+  - **Ask me before**: typing, sending (Enter), deleting, keyboard shortcuts, or every action. The panel shows the
+    action with Allow / Deny. The backend also holds some actions for approval itself, such as card numbers,
+    secrets, destructive shell commands and session keys like super+L. A question nobody answers is declined after
+    60 s.
+  - **Never act in windows**: actions are refused while a window whose app id or title contains one of these has
+    focus. This needs a compositor that says which window has focus (wlr-foreign-toplevel-management: labwc, sway,
+    Wayfire); elsewhere the client warns that it cannot enforce the list.
+  - Limits: actions per second and characters per typing action; anything over them is dropped and reported.
+  - The agent's keys never reach the client itself. The panel takes the keyboard only while you type an
+    instruction, and the agent pauses meanwhile.
 - `reaction_bench`: the end-to-end latency benchmark (red squares; paint to injected click).
+- Test tools: `policy_check` (unit checks of the client's action policy), `focus_probe` (prints the focused window),
+  `click_at` (clicks the UI for click-through tests), `fake_user` and `crash_press` (override and fault injection).
 
 ## Requirements (Debian 13 / Raspberry Pi OS, Ubuntu with a wlroots compositor)
 
@@ -49,7 +62,7 @@ cmake -S . -B build -G Ninja && ninja -C build
 
 `lattice_hyperdriver` prints its certificate fingerprint and token when it starts. Moving the mouse or typing takes
 control back from the agent: in the app it waits for **Carry on** (the CLI resumes after 3 s idle). Pressing Escape
-twice stops it.
+twice stops it. Answering a confirmation or sending an instruction hands control back.
 
 ## Protocol
 

@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
 
 #include "audio/audio_source.h"
+#include "capture/focus_watcher.h"
 #include "capture/wayland_capture.h"
 #include "input/evdev_monitor.h"
 #include "input/uinput_sink.h"
@@ -31,11 +34,26 @@ struct ClientSession::Impl {
     double fps = 10;
     Clock::time_point t0;
     std::thread cap_th, ctl_th;
-    std::atomic<bool> stop{false}, suspended{false}, killed{false}, watch_only{false};
+    std::atomic<bool> stop{false}, suspended{false}, killed{false}, watch_only{false}, ui_focused{false};
     std::mutex mask_mu, mic_mu;
     std::unique_ptr<audio::AudioSource> mic;
     std::vector<std::array<double, 4>> masks;
     std::mutex exec_mu;  // one action at a time; override waits for it
+    capture::FocusWatcher focus;
+    std::mutex policy_mu;
+    ActionPolicy policy;
+    double ptr_x = 0.5, ptr_y = 0.5;  // the agent's last pointer position (control thread)
+    // confirm-before-act (control thread, except the answer)
+    struct Open {
+        json msg;
+        uint64_t id;
+        Clock::time_point at;
+        uint64_t focus;  // the window that had focus when it was asked: focused again before an approved action runs
+    };
+    std::optional<Open> open;
+    std::deque<std::pair<json, bool>> queued;  // (message, is pending) arriving while a confirmation is open
+    std::mutex answer_mu;
+    std::optional<std::pair<uint64_t, bool>> answer;
 
     void Log(const std::string& s) {
         if (self->on_log) self->on_log(s);
@@ -108,6 +126,7 @@ struct ClientSession::Impl {
         };
         double fx = 0, fy = 0;
         const bool has_xy = coord(&fx, &fy);
+        if (has_xy && name != "wait") ptr_x = fx, ptr_y = fy;
         auto need_xy = [&]() {
             if (!has_xy) *reason = "no coordinate";
             return has_xy;
@@ -157,6 +176,139 @@ struct ClientSession::Impl {
         return "executed";
     }
 
+    void Report(const json& j, const std::string& status, const std::string& reason) {
+        Log("action " + j.value("name", std::string("?")) + " " + j.value("params", json::object()).dump() + " -> " +
+            status + (reason.empty() ? "" : " (" + reason + ")"));
+        if (self->on_action && status != "held") {
+            const auto c = j.value("params", json::object()).value("coordinate", json::array());
+            const bool xy = c.size() == 2 && c[0].is_number() && c[1].is_number();
+            self->on_action(j.value("name", std::string()), xy ? (c[0].get<double>() + 0.5) / 1000 : -1,
+                            xy ? (c[1].get<double>() + 0.5) / 1000 : -1, status);
+        }
+        json r{{"type", "report"}, {"id", j["id"]}, {"status", status},
+               {"t_us", std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count()}};
+        if (!reason.empty()) r["reason"] = reason;
+        ep->Send(r.dump());
+    }
+
+    void OpenConfirm(const json& j, const std::string& reason) {
+        const uint64_t id = j.value("id", 0ULL);
+        open = Open{j, id, Clock::now(), focus.FocusedToken()};
+        Log("waiting for the user to approve: " + ActionPolicy::Describe(j) + " (" + reason + ")");
+        Status("confirming");
+        if (self->on_confirm) self->on_confirm(id, ActionPolicy::Describe(j), reason, true);
+    }
+
+    // An action or pending action from the backend. Runs on the control thread.
+    void Incoming(const json& j, bool pending) {
+        if (open) {  // behind an action the user has not approved yet
+            queued.emplace_back(j, pending);
+            return;
+        }
+        const std::string name = j.value("name", "");
+        std::string reason, status;
+        {
+            std::lock_guard<std::mutex> g(exec_mu);
+            if (suspended || killed) {
+                status = "dropped";
+                reason = killed ? "stopped by the user" : "the user has control";
+                ++self->stats_.dropped;
+            } else if (watch_only && ActionPolicy::IsInput(name)) {
+                status = "refused";
+                reason = "watch-only mode: the user only wants you to look and talk";
+            } else if (ui_focused && ActionPolicy::IsInput(name) && !pending) {
+                status = "dropped";
+                reason = "the user is typing in the Hyperdriver panel";
+                ++self->stats_.dropped;
+            } else {
+                const auto w = focus.Focused();
+                PolicyVerdict v;
+                {
+                    std::lock_guard<std::mutex> pg(policy_mu);
+                    v = policy.Check(j, ptr_x, ptr_y, w.app_id, w.title);
+                }
+                if (v.kind == PolicyVerdict::kDrop || v.kind == PolicyVerdict::kRefuse) {
+                    status = v.kind == PolicyVerdict::kDrop ? "dropped" : "refused";
+                    reason = v.reason;
+                    ++self->stats_.dropped;
+                } else if (pending || v.kind == PolicyVerdict::kConfirm) {
+                    if (!pending) Report(j, "held", v.reason);  // interim: the backend waits for the final report
+                    OpenConfirm(j, pending ? j.value("reason", std::string("the backend's safety rules")) : v.reason);
+                    return;
+                } else {
+                    status = Execute(j, &reason);
+                    ++self->stats_.actions;
+                }
+            }
+        }
+        Report(j, status, reason);
+    }
+
+    // Close the open confirmation: run it (approved) or refuse it, then the queued actions.
+    void CloseConfirm(bool approved, const std::string& why) {
+        Open o = *open;
+        open.reset();
+        if (self->on_confirm) self->on_confirm(o.id, ActionPolicy::Describe(o.msg), why, false);
+        std::deque<std::pair<json, bool>> rest;
+        rest.swap(queued);
+        if (approved) {
+            std::string reason, status;
+            // answering in the client's panel moved keyboard focus to it: give it back to the window the action was for
+            const bool input = ActionPolicy::IsInput(o.msg.value("name", ""));
+            if (o.focus && input && focus.Activate(o.focus)) std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            for (int i = 0; input && ui_focused && i < 25; ++i)  // the panel lets go of the keyboard after a click
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            {
+                std::lock_guard<std::mutex> g(exec_mu);
+                PolicyVerdict v;
+                {
+                    std::lock_guard<std::mutex> pg(policy_mu);
+                    v = policy.CheckApproved(o.msg, ptr_x, ptr_y);
+                }
+                if (killed) status = "dropped", reason = "stopped by the user";
+                else if (input && ui_focused) status = "dropped", reason = "keyboard focus stayed on the Hyperdriver panel";
+                else if (v.kind != PolicyVerdict::kRun) status = "dropped", reason = v.reason;
+                else status = Execute(o.msg, &reason), ++self->stats_.actions;
+            }
+            Report(o.msg, status, reason);
+            Status("acting");
+            while (!rest.empty()) {  // the actions after it, in order; one may open a new confirmation
+                auto [m, p] = rest.front();
+                rest.pop_front();
+                Incoming(m, p);
+                if (open) {
+                    for (auto& r : rest) queued.push_back(r);
+                    break;
+                }
+            }
+        } else {
+            Report(o.msg, killed ? "dropped" : "refused", why);
+            // a pending action's followers were never sent (the backend keeps them); an action's were: drop them
+            for (auto& [m, p] : rest) Report(m, "dropped", "an earlier action was not approved");
+            Status(killed ? "stopped" : "watching");
+        }
+    }
+
+    void PumpConfirm() {
+        if (!open) return;
+        std::optional<std::pair<uint64_t, bool>> a;
+        {
+            std::lock_guard<std::mutex> g(answer_mu);
+            a.swap(answer);
+        }
+        if (killed) {
+            CloseConfirm(false, "stopped by the user");
+        } else if (a && a->first == open->id) {
+            if (suspended) {  // answering (moving the mouse to Allow / Deny) is not taking control: hand it back
+                suspended = false;
+                if (!ui_focused) ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
+            }
+            CloseConfirm(a->second, a->second ? "" : "the user declined");
+        } else if (Clock::now() - open->at > std::chrono::duration<double>(o.confirm_timeout_s)) {
+            CloseConfirm(false, "no answer from the user");
+        }
+    }
+
     void ControlLoop() {
         while (!stop) {
             ep->Wait(20);
@@ -170,35 +322,8 @@ struct ClientSession::Impl {
                 const auto j = json::parse(line, nullptr, false);
                 if (j.is_discarded()) continue;
                 const std::string t = j.value("type", "");
-                if (t == "action") {
-                    std::string reason, status;
-                    {
-                        std::lock_guard<std::mutex> g(exec_mu);
-                        if (suspended || killed) {
-                            status = "dropped";
-                            reason = killed ? "stopped by the user" : "the user has control";
-                            ++self->stats_.dropped;
-                        } else if (watch_only && j.value("name", "") != "wait" && j.value("name", "") != "terminate" &&
-                                   j.value("name", "") != "answer") {
-                            status = "refused";
-                            reason = "watch-only mode: the user only wants you to look and talk";
-                        } else {
-                            status = Execute(j, &reason);
-                            ++self->stats_.actions;
-                        }
-                    }
-                    Log("action " + j.value("name", std::string("?")) + " " + j.value("params", json::object()).dump() +
-                        " -> " + status + (reason.empty() ? "" : " (" + reason + ")"));
-                    if (self->on_action) {
-                        const auto c = j.value("params", json::object()).value("coordinate", json::array());
-                        const bool xy = c.size() == 2 && c[0].is_number() && c[1].is_number();
-                        self->on_action(j.value("name", std::string()), xy ? (c[0].get<double>() + 0.5) / 1000 : -1,
-                                        xy ? (c[1].get<double>() + 0.5) / 1000 : -1, status);
-                    }
-                    json r{{"type", "report"}, {"id", j["id"]}, {"status", status},
-                           {"t_us", std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count()}};
-                    if (!reason.empty()) r["reason"] = reason;
-                    ep->Send(r.dump());
+                if (t == "action" || t == "pending") {
+                    Incoming(j, t == "pending");
                 } else if (t == "say") {
                     if (self->on_say) self->on_say(j.value("text", ""), j.value("done", false));
                 } else if (t == "transcript") {
@@ -209,8 +334,9 @@ struct ClientSession::Impl {
                     Log("server error: " + j.value("message", std::string()));
                 }
             }
+            PumpConfirm();
             // auto resume after an override once the user has been idle
-            if (suspended && !killed && o.auto_resume_s > 0 &&
+            if (suspended && !killed && !ui_focused && o.auto_resume_s > 0 &&
                 Clock::now() - mon.LastInput() > std::chrono::duration<double>(o.auto_resume_s)) {
                 suspended = false;
                 ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
@@ -249,6 +375,13 @@ bool ClientSession::Start(std::string* err) {
         I.Status("stopped");
     };
     if (!I.mon.Start(err)) return false;
+    I.policy.Set(I.o.policy);
+    {
+        std::string ferr;
+        if (!I.focus.Start(&ferr)) {
+            if (!I.o.policy.deny_windows.empty()) I.Log("window deny list not enforced: " + ferr);
+        }
+    }
     I.ep = net::Endpoint::Client(I.o.host, static_cast<uint16_t>(I.o.port), I.o.pin, err);
     if (!I.ep) return false;
     I.ep->Send(json{{"type", "hello"}, {"protocol", proto::kVersion}, {"token", I.o.token},
@@ -328,7 +461,7 @@ void ClientSession::Resume() {
     Impl& I = *impl_;
     if (!I.suspended || I.killed) return;
     I.suspended = false;
-    if (I.ep) I.ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
+    if (I.ep && !I.ui_focused) I.ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
     I.Log("the agent has control again");
     I.Status("watching");
 }
@@ -342,6 +475,26 @@ void ClientSession::SetMasks(std::vector<std::array<double, 4>> m) {
     impl_->masks = std::move(m);
 }
 
+void ClientSession::Confirm(uint64_t id, bool approve) {
+    std::lock_guard<std::mutex> g(impl_->answer_mu);
+    impl_->answer = std::make_pair(id, approve);
+}
+
+void ClientSession::SetPolicy(PolicyConfig p) {
+    std::lock_guard<std::mutex> g(impl_->policy_mu);
+    impl_->policy.Set(std::move(p));
+}
+
+void ClientSession::SetUiFocused(bool f) {
+    Impl& I = *impl_;
+    if (I.ui_focused.exchange(f) == f || !I.ep || I.killed) return;
+    // the user is in the client's own UI: the agent pauses as for an override (unless one is already going on)
+    if (I.suspended) return;
+    I.ep->Send(json{{"type", "user"}, {"state", f ? "override_start" : "override_end"}}.dump());
+}
+
+bool ClientSession::FocusKnown() const { return impl_->focus.Available(); }
+
 void ClientSession::SendText(const std::string& text) {
     if (impl_->ep) impl_->ep->Send(json{{"type", "text"}, {"text", text}}.dump());
 }
@@ -350,6 +503,12 @@ void ClientSession::Stop() {
     Impl& I = *impl_;
     if (!running_.exchange(false)) return;
     StopMic();
+    I.stop = true;  // the control thread ends; then answer what it left open
+    if (I.ctl_th.joinable()) I.ctl_th.join();
+    if (I.open && I.ep) {
+        I.killed = true;
+        I.CloseConfirm(false, "stopped by the user");
+    }
     if (I.ep) I.ep->Send(json{{"type", "bye"}}.dump());
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     I.stop = true;
