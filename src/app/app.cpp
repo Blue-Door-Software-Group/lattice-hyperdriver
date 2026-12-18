@@ -681,14 +681,21 @@ public:
     }
 
     // --connect: connect at start; --text: then send this instruction
-    void AutoStart(bool connect_now, const QString& first) {
-        if (!connect_now && first.isEmpty()) return;
-        QTimer::singleShot(500, this, [this, first]() {
+    // audio_file (tests: the task set): a 16 kHz mono WAV played as the microphone 2 s after connecting
+    void AutoStart(bool connect_now, const QString& first, const QString& audio_file = QString()) {
+        if (!connect_now && first.isEmpty() && audio_file.isEmpty()) return;
+        QTimer::singleShot(500, this, [this, first, audio_file]() {
             Connect();
             if (session_ && !first.isEmpty()) {
                 text_->setText(first);
                 Send();
             }
+            if (session_ && !audio_file.isEmpty())
+                QTimer::singleShot(2000, this, [this, audio_file]() {
+                    std::string err;
+                    if (session_ && !session_->StartAudioFile(audio_file.toStdString(), &err))
+                        Log("audio file: " + QString::fromStdString(err));
+                });
         });
     }
 
@@ -796,13 +803,9 @@ private:
                 self->PushMasks();  // before the mark is painted, so no frame shows it to the agent
             }, Qt::QueuedConnection);
         };
-        session_->on_action = [self](const std::string&, double fx, double fy, const std::string& status) {
-            if (fx < 0 || status != "executed") return;
-            QMetaObject::invokeMethod(self, [self, fx, fy]() {
-                self->ov_->SetMark(fx, fy, "action");
-                self->PushMasks();
-            }, Qt::QueuedConnection);
-        };
+        // No ring where the agent clicks: the overlay is blanked from the frames, so the ring hid exactly the spot the
+        // agent had to look at to see what its click did (it clicked the menu icon again and again). The pointer
+        // already moves there, which shows the user where it acted.
         session_->on_confirm = [self](uint64_t id, const std::string& what, const std::string& why, bool open) {
             QMetaObject::invokeMethod(self, [self, id, what, why, open]() {
                 if (!open) {
@@ -979,11 +982,12 @@ int main(int argc, char** argv) {
     }
     app.setApplicationName("hyperdriver");
     bool connect_now = false;
-    QString first, overlay = "auto";
+    QString first, overlay = "auto", audio_file;
     const QStringList args = app.arguments();
     for (int i = 1; i < args.size(); ++i) {
         if (args[i] == "--connect") connect_now = true;
         else if (args[i] == "--text" && i + 1 < args.size()) first = args[++i];
+        else if (args[i] == "--audio-file" && i + 1 < args.size()) audio_file = args[++i], connect_now = true;
         else if (args[i] == "--overlay" && i + 1 < args.size()) overlay = args[++i];
         else if (args[i] == "--overlay-helper") return RunOverlayHelper(app);
     }
@@ -1009,6 +1013,6 @@ int main(int argc, char** argv) {
     Panel panel(ov.get());
     panel.Place();
     QTimer::singleShot(300, &panel, [&panel]() { panel.CheckSetupAtStart(); });
-    panel.AutoStart(connect_now, first);
+    panel.AutoStart(connect_now, first, audio_file);
     return app.exec();
 }

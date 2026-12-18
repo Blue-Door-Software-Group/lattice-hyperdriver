@@ -85,7 +85,9 @@ struct ClientSession::Impl {
             env += " with the " + d + " desktop";
             if (type && *type) env += std::string(" (") + type + ")";
         }
-        env += ". It is Linux: keyboard shortcuts use Ctrl, not Cmd.";
+        // Alt+F4 closes the focused window on GNOME, KDE, Xfce and labwc alike (seen: the model clicking the
+        // maximise button beside a 10-pixel close button and declaring the window closed)
+        env += ". It is Linux: keyboard shortcuts use Ctrl, not Cmd. Alt+F4 closes the focused window.";
         // the default browser's name, from its desktop entry
         std::string id;
         if (FILE* p = popen("xdg-settings get default-web-browser 2>/dev/null", "r")) {
@@ -94,15 +96,69 @@ struct ClientSession::Impl {
             pclose(p);
         }
         while (!id.empty() && (id.back() == '\n' || id.back() == ' ')) id.pop_back();
-        if (!id.empty() && id.find('/') == std::string::npos) {
-            const char* home = std::getenv("HOME");
-            std::string name;
-            for (const std::string dir : {std::string(home ? home : "") + "/.local/share/applications",
-                                          std::string("/usr/local/share/applications"),
-                                          std::string("/usr/share/applications")})
-                if (name.empty()) name = read_value(dir + "/" + id, "Name");
-            if (!name.empty()) env += " The web browser is " + name + ".";
+        const char* home = std::getenv("HOME");
+        const std::vector<std::string> app_dirs = {std::string(home ? home : "") + "/.local/share/applications",
+                                                   "/usr/local/share/applications", "/usr/share/applications"};
+        // a desktop entry's name and the command that starts it ("" if not found)
+        auto entry = [&](const std::string& desktop_id, std::string* cmd) {
+            if (desktop_id.empty() || desktop_id.find('/') != std::string::npos) return std::string();
+            for (const auto& dir : app_dirs) {
+                const std::string name = read_value(dir + "/" + desktop_id, "Name");
+                if (name.empty()) continue;
+                std::string exec = read_value(dir + "/" + desktop_id, "Exec");
+                *cmd = exec.substr(0, exec.find(' '));
+                if (const auto sl = cmd->rfind('/'); sl != std::string::npos) *cmd = cmd->substr(sl + 1);
+                return name;
+            }
+            return std::string();
+        };
+        auto first_line = [](const std::string& command) {
+            std::string out;
+            if (FILE* p = popen(command.c_str(), "r")) {
+                char buf[512] = {};
+                if (std::fgets(buf, sizeof(buf), p)) out = buf;
+                pclose(p);
+            }
+            while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
+            return out;
+        };
+        std::string cmd;
+        if (const auto name = entry(id, &cmd); !name.empty())
+            env += " The web browser is " + name + (cmd.empty() ? "" : " (" + cmd + ")") + ".";
+        // the other everyday apps (seen: the model starting gedit, which was not installed): the defaults for text
+        // files and folders, the terminal, and an app called "Text Editor" if that is another one
+        std::vector<std::string> apps;
+        auto add = [&](const std::string& role, const std::string& desktop_id) {
+            std::string c;
+            const auto name = entry(desktop_id, &c);
+            if (name.empty()) return;
+            const std::string item = role + ": " + name + (c.empty() ? "" : " (" + c + ")");
+            if (std::find(apps.begin(), apps.end(), item) == apps.end()) apps.push_back(item);
+        };
+        add("text files open in", first_line("xdg-mime query default text/plain 2>/dev/null"));
+        add("file manager", first_line("xdg-mime query default inode/directory 2>/dev/null"));
+        if (const auto term = first_line("readlink -f /etc/alternatives/x-terminal-emulator 2>/dev/null"); !term.empty()) {
+            const std::string t = term.substr(term.rfind('/') + 1);
+            std::string c;
+            if (!entry(t + ".desktop", &c).empty()) add("terminal", t + ".desktop");
+            else apps.push_back("terminal: " + t);
         }
+        for (const auto& dir : app_dirs) {  // the app the menu calls "Text Editor"
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                if (e.path().extension() != ".desktop") continue;
+                if (read_value(e.path().string(), "GenericName") == "Text Editor" &&
+                    read_value(e.path().string(), "NoDisplay") != "true" &&
+                    read_value(e.path().string(), "Terminal") != "true")  // not vim and the like
+                    add("text editor", e.path().filename().string());
+            }
+        }
+        if (!apps.empty()) {
+            env += " Installed apps (command in brackets): ";
+            for (size_t i = 0; i < apps.size(); ++i) env += (i ? "; " : "") + apps[i];
+            env += ".";
+        }
+        if (env.size() > 590) env = env.substr(0, 590);
         return env;
     }
     // Control goes back to the agent: Carry on, a new instruction (typed or spoken), an answer to a question, or the
