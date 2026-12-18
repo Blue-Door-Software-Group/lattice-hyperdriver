@@ -20,6 +20,9 @@ Status: R2 (client), R3 (voice) and R4 safety rules built; see the open pull req
   PipeWire microphone (16 kHz mono) goes to the backend, which transcribes it (sherpa-onnx); a rough transcript is shown
   live, and when you finish a sentence the backend's accurate final pass (`--asr-final`) replaces it and the agent
   acts.
+- Microphone level: between sentences the client turns the system's microphone volume down when your voice clipped
+  and up when it was too quiet (Settings → Voice; CLI `--no-auto-mic-level`), through WirePlumber's `wpctl` or
+  `pactl`. Clipping cannot be fixed after the fact, so the level changes at the source; each change is logged.
 - Safety (Settings → Safety; CLI flags in `src/app/cli.cpp`):
   - **Ask me before**: typing, sending (Enter), deleting, keyboard shortcuts, or every action (default: deleting only). The panel shows the
     action with Allow / Deny. The backend also holds some actions for approval itself, such as card numbers,

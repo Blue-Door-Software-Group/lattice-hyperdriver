@@ -77,6 +77,7 @@ struct Settings {
     // on or a new instruction hands it back)
     double auto_resume_s = 2.0;
     QString ptt_key = "rightctrl";  // push-to-talk (FR-C-31: the default way to talk); "" = off
+    bool auto_mic_level = true;     // adjust the system microphone volume between sentences
     QString masks;
     std::vector<std::array<double, 4>> Masks() const {
         std::vector<std::array<double, 4>> out;
@@ -124,6 +125,7 @@ struct Settings {
         auto_resume_s = o.value("auto_resume_s").toDouble(auto_resume_s);
         masks = o.value("privacy_masks").toString();
         ptt_key = o.value("ptt_key").toString(ptt_key);
+        auto_mic_level = o.value("auto_mic_level").toBool(auto_mic_level);
     }
     void Save() const {
         QDir().mkpath(QFileInfo(Path()).absolutePath());
@@ -142,7 +144,8 @@ struct Settings {
                                           {"retention_days", retention_days},
                                           {"auto_resume_s", auto_resume_s},
                                           {"privacy_masks", masks},
-                                          {"ptt_key", ptt_key}})
+                                          {"ptt_key", ptt_key},
+                                          {"auto_mic_level", auto_mic_level}})
                     .toJson());
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);  // the token is a secret
     }
@@ -473,6 +476,11 @@ public:
         ptt_->setCurrentIndex(std::max(0, ptt_->findData(s->ptt_key)));
         ptt_->setToolTip("Push to talk: speak while holding the key. The Mic button keeps listening until you turn it off.");
         f->addRow("Push to talk", ptt_);
+        mic_level_ = new QCheckBox("Adjust the microphone level automatically");
+        mic_level_->setChecked(s->auto_mic_level);
+        mic_level_->setToolTip("Between sentences, turns the system's microphone volume down when your voice clipped "
+                               "and up when it was too quiet.");
+        f->addRow(mic_level_);
         f->addRow(new QLabel("<b>Privacy</b>"));
         masks_ = new QLineEdit(s->masks);
         masks_->setPlaceholderText("e.g. 0 0 30 100; 70 0 30 10");
@@ -507,6 +515,7 @@ public:
             s_->auto_resume_s = resume_->value();
             s_->masks = masks_->text().trimmed();
             s_->ptt_key = ptt_->currentData().toString();
+            s_->auto_mic_level = mic_level_->isChecked();
             s_->record = record_->isChecked();
             s_->retention_days = keep_->value();
             s_->Save();
@@ -519,7 +528,7 @@ private:
     Settings* s_;
     QLineEdit *host_, *pin_, *token_, *output_, *deny_, *masks_;
     QSpinBox *port_, *chars_, *keep_;
-    QCheckBox* record_;
+    QCheckBox *record_, *mic_level_;
     QComboBox* ptt_;
     QDoubleSpinBox *rate_, *resume_;
     std::vector<QCheckBox*> cats_;
@@ -748,6 +757,7 @@ private:
         o.record_retention_days = settings_.retention_days;
         o.privacy_masks = settings_.Masks();
         o.ptt_key = settings_.ptt_key.toStdString();
+        o.auto_mic_level = settings_.auto_mic_level;
         session_ = std::make_unique<hd::ClientSession>(o);
         auto* self = this;
         session_->on_log = [self](const std::string& m) {
