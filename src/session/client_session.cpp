@@ -106,7 +106,7 @@ struct ClientSession::Impl {
             name == "triple_click") {
             if (!need_xy()) return "refused";
             sink.Move(fx, fy);
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));  // the pointer lands before the press
             const int b = name == "right_click" ? 1 : name == "middle_click" ? 2 : 0;
             sink.Click(b, name == "double_click" ? 2 : name == "triple_click" ? 3 : 1);
         } else if (name == "mouse_move") {

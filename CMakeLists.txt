@@ -44,3 +44,10 @@ target_compile_options(hd_core PRIVATE -O3 -Wall)
 
 add_executable(hyperdriver-cli src/app/cli.cpp)
 target_link_libraries(hyperdriver-cli PRIVATE hd_core)
+
+# Qt 6 tools and (later) the desktop app
+find_package(Qt6 COMPONENTS Widgets)
+if(Qt6_FOUND)
+  add_executable(reaction_bench tools/reaction_bench.cpp)
+  target_link_libraries(reaction_bench PRIVATE Qt6::Widgets)
+endif()
