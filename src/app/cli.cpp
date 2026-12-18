@@ -86,6 +86,9 @@ int main(int argc, char** argv) {
     s.on_say = [&](const std::string& t, bool done) {
         if (done) std::printf("[%7.3f] say: %s\n", stamp(), t.c_str()), std::fflush(stdout);
     };
+    s.on_point = [&](double fx, double fy) {
+        std::printf("[%7.3f] pointing at %.3f, %.3f\n", stamp(), fx, fy), std::fflush(stdout);
+    };
     std::atomic<uint64_t> asking{0};  // the open confirmation's id (0: none)
     s.on_confirm = [&](uint64_t id, const std::string& what, const std::string& reason, bool open) {
         if (!open) {

@@ -20,6 +20,7 @@
 #include <QLineEdit>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPen>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QProcessEnvironment>
@@ -152,6 +153,9 @@ public:
     virtual ~OverlayIf() = default;
     virtual void SetState(const QString& s) = 0;
     virtual void SetSay(const QString& t, bool done) = 0;
+    // a mark on the screen (fractions of the captured output): "point", where the agent's words point (FR-C-61),
+    // shown with the words; "action", where it just acted, for a moment (FR-C-63)
+    virtual void SetMark(double fx, double fy, const QString& kind) = 0;
     [[nodiscard]] virtual std::vector<std::array<double, 4>> Masks() const = 0;
 };
 
@@ -168,7 +172,12 @@ public:
         fade_.setSingleShot(true);
         connect(&fade_, &QTimer::timeout, this, [this]() {
             say_.clear();
+            if (mark_kind_ == "point") mark_kind_.clear();
             update();
+        });
+        mark_fade_.setSingleShot(true);
+        connect(&mark_fade_, &QTimer::timeout, this, [this]() {
+            if (mark_kind_ == "action") mark_kind_.clear(), update();
         });
     }
     void Place() {
@@ -198,12 +207,19 @@ public:
         if (done) fade_.start(8000);
         update();
     }
+    void SetMark(double fx, double fy, const QString& kind) override {
+        if (kind == "action" && mark_kind_ == "point" && fade_.isActive()) return;  // the words' mark stays
+        mark_ = QPointF(fx * width(), fy * height());
+        mark_kind_ = kind;
+        if (kind == "action") mark_fade_.start(700);
+        update();
+    }
     // the regions this overlay draws on (fractions of the screen), for masking
     std::vector<std::array<double, 4>> Masks() const override {
         std::vector<std::array<double, 4>> m;
         const double W = width(), H = height();
         if (W <= 0 || H <= 0) return m;
-        for (const QRect& r : {PillRect(), say_.isEmpty() ? QRect() : BubbleRect()})
+        for (const QRect& r : {PillRect(), say_.isEmpty() ? QRect() : BubbleRect(), MarkRect()})
             if (!r.isEmpty()) m.push_back({r.x() / W, r.y() / H, r.width() / W, r.height() / H});
         return m;
     }
@@ -211,6 +227,10 @@ public:
 protected:
     QRect PillRect() const { return QRect(width() / 2 - 160, 6, 320, 30); }
     QRect BubbleRect() const { return QRect(width() / 2 - 380, 42, 760, 64); }
+    QRect MarkRect() const {
+        if (mark_kind_.isEmpty()) return {};
+        return QRect(static_cast<int>(mark_.x()) - 34, static_cast<int>(mark_.y()) - 34, 68, 68);
+    }
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
@@ -236,11 +256,26 @@ protected:
             p.setFont(f);
             p.drawText(b.adjusted(14, 6, -14, -6), Qt::AlignVCenter | Qt::AlignLeft | Qt::TextWordWrap, say_);
         }
+        if (!mark_kind_.isEmpty()) {  // a ring at the mark; the words' mark is tied to the bubble by a line
+            const bool point = mark_kind_ == "point";
+            const QColor c = point ? QColor(255, 190, 40) : QColor(90, 160, 255);
+            if (point && !say_.isEmpty()) {
+                p.setPen(QPen(QColor(c.red(), c.green(), c.blue(), 170), 2, Qt::DashLine));
+                p.drawLine(QPointF(BubbleRect().center().x(), BubbleRect().bottom()), mark_);
+            }
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(c, 4));
+            p.drawEllipse(mark_, 26, 26);
+            p.setPen(QPen(QColor(20, 24, 32, 200), 1.5));
+            p.drawEllipse(mark_, 29, 29);
+        }
     }
 
 private:
     QString state_ = "disconnected", say_;
-    QTimer fade_;
+    QTimer fade_, mark_fade_;
+    QPointF mark_;
+    QString mark_kind_;
 };
 
 // GNOME Wayland has no layer-shell: the overlay runs as a helper process (this binary, --overlay-helper) on Qt's
@@ -282,6 +317,9 @@ public:
     }
     void SetState(const QString& s) override { Write(QJsonObject{{"state", s}}); }
     void SetSay(const QString& t, bool done) override { Write(QJsonObject{{"say", t}, {"done", done}}); }
+    void SetMark(double fx, double fy, const QString& kind) override {
+        Write(QJsonObject{{"mark", QJsonArray{fx, fy}}, {"kind", kind}});
+    }
     std::vector<std::array<double, 4>> Masks() const override { return masks_; }
 
 private:
@@ -297,6 +335,7 @@ class NoOverlay : public OverlayIf {
 public:
     void SetState(const QString&) override {}
     void SetSay(const QString&, bool) override {}
+    void SetMark(double, double, const QString&) override {}
     std::vector<std::array<double, 4>> Masks() const override { return {}; }
 };
 
@@ -320,6 +359,10 @@ int RunOverlayHelper(QApplication& app) {
             buf.remove(0, nl + 1);
             if (o.contains("state")) ov.SetState(o.value("state").toString());
             if (o.contains("say")) ov.SetSay(o.value("say").toString(), o.value("done").toBool());
+            if (o.contains("mark")) {
+                const auto m = o.value("mark").toArray();
+                if (m.size() == 2) ov.SetMark(m[0].toDouble(), m[1].toDouble(), o.value("kind").toString());
+            }
         }
     });
     QString last;
@@ -664,6 +707,19 @@ private:
                 if (done) self->Log("agent: " + QString::fromStdString(t));
             }, Qt::QueuedConnection);
         };
+        session_->on_point = [self](double fx, double fy) {
+            QMetaObject::invokeMethod(self, [self, fx, fy]() {
+                self->ov_->SetMark(fx, fy, "point");
+                self->PushMasks();  // before the mark is painted, so no frame shows it to the agent
+            }, Qt::QueuedConnection);
+        };
+        session_->on_action = [self](const std::string&, double fx, double fy, const std::string& status) {
+            if (fx < 0 || status != "executed") return;
+            QMetaObject::invokeMethod(self, [self, fx, fy]() {
+                self->ov_->SetMark(fx, fy, "action");
+                self->PushMasks();
+            }, Qt::QueuedConnection);
+        };
         session_->on_confirm = [self](uint64_t id, const std::string& what, const std::string& why, bool open) {
             QMetaObject::invokeMethod(self, [self, id, what, why, open]() {
                 if (!open) {
@@ -748,6 +804,13 @@ private:
         QWidget::leaveEvent(e);
     }
 
+    void PushMasks() {  // the client's own UI is blanked from every frame (FR-C-26)
+        if (!session_) return;
+        auto m = ov_->Masks();
+        for (auto& r : Masks()) m.push_back(r);
+        session_->SetMasks(m);
+    }
+
     void Answer(bool approve) {
         ReleaseKeyboard();
         if (!session_ || !confirm_id_) return;
@@ -768,9 +831,7 @@ private:
                         : rtt < 0             ? ""
                                               : QString("  ·  %1 ms%2").arg(rtt, 0, 'f', 0).arg(rtt > 100 ? " (slow link)" : "");
             state_->setText(state_name_ + c);
-            auto m = ov_->Masks();
-            for (auto& r : Masks()) m.push_back(r);
-            session_->SetMasks(m);
+            PushMasks();
         }
     }
 

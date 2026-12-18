@@ -419,7 +419,12 @@ struct ClientSession::Impl {
                     Incoming(j, t == "pending");
                 } else if (t == "say") {
                     if (self->on_say) self->on_say(j.value("text", ""), j.value("done", false));
-                    if (j.value("done", false)) rec.Event(Us(), "say", {{"text", j.value("text", "")}});
+                    const auto pt = j.value("point", json());
+                    const bool has_pt = pt.is_array() && pt.size() == 2 && pt[0].is_number() && pt[1].is_number();
+                    if (has_pt && self->on_point)
+                        self->on_point((pt[0].get<double>() + 0.5) / 1000.0, (pt[1].get<double>() + 0.5) / 1000.0);
+                    if (j.value("done", false))
+                        rec.Event(Us(), "say", {{"text", j.value("text", "")}, {"point", has_pt ? pt : json()}});
                 } else if (t == "transcript") {
                     if (self->on_transcript) self->on_transcript(j.value("text", ""), j.value("final", false));
                     if (j.value("final", false)) rec.Event(Us(), "heard", {{"text", j.value("text", "")}});
