@@ -26,6 +26,13 @@ struct ClientOptions {
     std::string client_name = "hyperdriver-client";
     PolicyConfig policy;           // limits, confirm-before-act categories, window deny list (D9)
     double confirm_timeout_s = 60; // an unanswered confirmation is declined after this long
+    // diagnostics recording (FR-C-70): frames as sent + events, local only; on by default
+    bool record = true;
+    std::string record_root;         // "" = ~/.local/share/lattice-hyperdriver/recordings
+    double record_retention_days = 7;  // older sessions are deleted at start (<= 0: keep all)
+    // privacy masks (FR-C-25): regions of the captured screen (fractions x, y, w, h) blacked out before a frame is
+    // encoded, so they are neither sent nor recorded
+    std::vector<std::array<double, 4>> privacy_masks;
 };
 
 struct ClientStats {
@@ -64,6 +71,8 @@ public:
     // Regions of the captured output (fractions 0..1: x, y, w, h) blanked in every frame before it is sent: the
     // client's own overlay, so the model never reads it (FR-C-26).
     void SetMasks(std::vector<std::array<double, 4>> masks);
+    void SetPrivacyMasks(std::vector<std::array<double, 4>> masks);  // replaces ClientOptions::privacy_masks
+    [[nodiscard]] std::string RecordingDir() const;  // "" when not recording
     // The user's answer to an on_confirm question. Answering also hands control back after an override (reaching
     // for Allow / Deny is the user's own input, not taking over).
     void Confirm(uint64_t id, bool approve);

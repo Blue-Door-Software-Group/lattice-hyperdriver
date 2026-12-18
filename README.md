@@ -25,6 +25,13 @@ Status: R2 (client), R3 (voice) and R4 safety rules built; see the open pull req
   - Limits: actions per second and characters per typing action; anything over them is dropped and reported.
   - The agent's keys never reach the client itself. The panel takes the keyboard only while you type an
     instruction, and the agent pauses meanwhile.
+- Recording (Settings → Privacy; CLI `--no-record`, `--record-dir`, `--retention-days`): every session is recorded on
+  this computer by default, for diagnostics. That covers every frame exactly as sent, plus one JSON line per event
+  (instructions, actions and their results, confirmations, overrides, transcripts, screen changes), under
+  `~/.local/share/lattice-hyperdriver/recordings/<date-time>/`. Sessions older than the retention period (7 days by
+  default) are deleted when a new one starts.
+- Privacy masks (Settings → Privacy; CLI `--mask X,Y,W,H`): screen regions blanked before a frame is encoded, so they
+  are never sent or recorded.
 - `reaction_bench`: the end-to-end latency benchmark (red squares; paint to injected click).
 - Test tools: `policy_check` (unit checks of the client's action policy), `focus_probe` (prints the focused window),
   `click_at` (clicks the UI for click-through tests), `fake_user` and `crash_press` (override and fault injection).

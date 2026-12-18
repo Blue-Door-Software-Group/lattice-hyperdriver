@@ -16,6 +16,7 @@
 #include "media/frame_encoder.h"
 #include "net/quic.h"
 #include "protocol/protocol.h"
+#include "session/recorder.h"
 
 namespace hd {
 
@@ -40,7 +41,9 @@ struct ClientSession::Impl {
     std::atomic<int> new_w{0}, new_h{0};  // the frame size from that welcome (capture thread applies it)
     std::mutex mask_mu, mic_mu;
     std::unique_ptr<audio::AudioSource> mic;
-    std::vector<std::array<double, 4>> masks;
+    std::vector<std::array<double, 4>> masks, privacy;
+    Recorder rec;
+    int64_t Us() const { return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count(); }
     std::mutex exec_mu;  // one action at a time; override waits for it
     capture::FocusWatcher focus;
     std::mutex policy_mu;
@@ -91,6 +94,7 @@ struct ClientSession::Impl {
                 geo_seen = cap.GeometryGeneration();
                 geometry_wait = true;
                 ep->Send(json{{"type", "geometry"}, {"screen", {{"width", cap.Width()}, {"height", cap.Height()}}}}.dump());
+                rec.Event(Us(), "geometry", {{"width", cap.Width()}, {"height", cap.Height()}});
                 Log("screen changed to " + std::to_string(cap.Width()) + "x" + std::to_string(cap.Height()) +
                     ": actions wait for the backend");
                 Status("paused");
@@ -108,6 +112,7 @@ struct ClientSession::Impl {
             {
                 std::lock_guard<std::mutex> g(mask_mu);
                 m = masks;
+                m.insert(m.end(), privacy.begin(), privacy.end());
             }
             enc->SetMasks(m);
             if (!enc->Encode(px, cap.Width(), cap.Height(), stride, cap.RgbOrder(), &jpeg)) {
@@ -126,6 +131,7 @@ struct ClientSession::Impl {
             std::memcpy(bytes.data() + proto::FrameHeader::kSize, jpeg.data(), jpeg.size());
             ep->SendFrame(std::move(bytes));
             last_send = Clock::now();
+            rec.Frame(fh.frame_id, fh.t_capture_us, jpeg);
             auto& st = self->stats_;
             ++st.frames;
             st.last_capture_to_send_ms = std::chrono::duration<double, std::milli>(last_send - at).count();
@@ -211,12 +217,16 @@ struct ClientSession::Impl {
                {"t_us", std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count()}};
         if (!reason.empty()) r["reason"] = reason;
         ep->Send(r.dump());
+        rec.Event(r["t_us"].get<int64_t>(), "action",
+                  {{"id", j["id"]}, {"name", j.value("name", "")}, {"params", j.value("params", json::object())},
+                   {"status", status}, {"reason", reason}});
     }
 
     void OpenConfirm(const json& j, const std::string& reason) {
         const uint64_t id = j.value("id", 0ULL);
         open = Open{j, id, Clock::now(), focus.FocusedToken()};
         Log("waiting for the user to approve: " + ActionPolicy::Describe(j) + " (" + reason + ")");
+        rec.Event(Us(), "confirm_open", {{"id", id}, {"what", ActionPolicy::Describe(j)}, {"reason", reason}});
         Status("confirming");
         if (self->on_confirm) self->on_confirm(id, ActionPolicy::Describe(j), reason, true);
     }
@@ -275,6 +285,7 @@ struct ClientSession::Impl {
         Open o = *open;
         open.reset();
         if (self->on_confirm) self->on_confirm(o.id, ActionPolicy::Describe(o.msg), why, false);
+        rec.Event(Us(), "confirm_close", {{"id", o.id}, {"approved", approved}, {"why", why}});
         std::deque<std::pair<json, bool>> rest;
         rest.swap(queued);
         if (approved) {
@@ -361,10 +372,13 @@ struct ClientSession::Impl {
                     Incoming(j, t == "pending");
                 } else if (t == "say") {
                     if (self->on_say) self->on_say(j.value("text", ""), j.value("done", false));
+                    if (j.value("done", false)) rec.Event(Us(), "say", {{"text", j.value("text", "")}});
                 } else if (t == "transcript") {
                     if (self->on_transcript) self->on_transcript(j.value("text", ""), j.value("final", false));
+                    if (j.value("final", false)) rec.Event(Us(), "heard", {{"text", j.value("text", "")}});
                 } else if (t == "status") {
                     Status(j.value("state", ""));
+                    rec.Event(Us(), "status", {{"state", j.value("state", "")}, {"detail", j.value("detail", "")}});
                 } else if (t == "welcome") {  // after a geometry change: the frame size for the new screen
                     new_h = j.value("height", 0);
                     new_w = j.value("width", 0);
@@ -404,6 +418,7 @@ bool ClientSession::Start(std::string* err) {
         I.suspended = true;
         I.sink.ReleaseAll();
         if (I.ep) I.ep->Send(json{{"type", "user"}, {"state", "override_start"}}.dump());
+        I.rec.Event(I.Us(), "override", {{"state", "start"}});
         I.Log("physical input: the user has control");
         I.Status("paused");
     };
@@ -411,6 +426,7 @@ bool ClientSession::Start(std::string* err) {
         I.killed = true;
         I.sink.ReleaseAll();
         if (I.ep) I.ep->Send(json{{"type", "user"}, {"state", "kill"}}.dump());
+        I.rec.Event(I.Us(), "kill", json::object());
         I.Log("Escape twice: stopped");
         I.Status("stopped");
     };
@@ -449,6 +465,20 @@ bool ClientSession::Start(std::string* err) {
     }
     I.enc = std::make_unique<media::FrameEncoder>(I.W, I.H);
     I.t0 = Clock::now();
+    I.privacy = I.o.privacy_masks;
+    if (I.o.record) {
+        const std::string root = I.o.record_root.empty() ? Recorder::DefaultRoot() : I.o.record_root;
+        const int pruned = Recorder::Prune(root, I.o.record_retention_days);
+        std::string rerr;
+        if (I.rec.Open(root, &rerr)) {
+            I.Log("recording to " + I.rec.Dir() + (pruned ? " (" + std::to_string(pruned) + " old session(s) removed)" : ""));
+            I.rec.Event(0, "session", {{"client", I.o.client_name}, {"server", I.o.host},
+                                       {"screen", {I.cap.Width(), I.cap.Height()}}, {"frames", {I.W, I.H}},
+                                       {"fps", I.fps}, {"privacy_masks", I.privacy}});
+        } else {
+            I.Log("recording off: " + rerr);
+        }
+    }
     I.Log("connected: capturing " + I.cap.OutputName() + " " + std::to_string(I.cap.Width()) + "x" +
           std::to_string(I.cap.Height()) + " -> frames " + std::to_string(I.W) + "x" + std::to_string(I.H) + " at " +
           std::to_string(static_cast<int>(I.fps)) + " fps");
@@ -502,6 +532,7 @@ void ClientSession::Resume() {
     if (!I.suspended || I.killed) return;
     I.suspended = false;
     if (I.ep && !I.ui_focused) I.ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
+    I.rec.Event(I.Us(), "override", {{"state", "end"}});
     I.Log("the agent has control again");
     I.Status("watching");
 }
@@ -535,7 +566,16 @@ void ClientSession::SetUiFocused(bool f) {
 
 bool ClientSession::FocusKnown() const { return impl_->focus.Available(); }
 
+void ClientSession::SetPrivacyMasks(std::vector<std::array<double, 4>> m) {
+    std::lock_guard<std::mutex> g(impl_->mask_mu);
+    impl_->privacy = std::move(m);
+    impl_->rec.Event(impl_->Us(), "privacy_masks", {{"masks", impl_->privacy}});
+}
+
+std::string ClientSession::RecordingDir() const { return impl_->rec.IsOpen() ? impl_->rec.Dir() : ""; }
+
 void ClientSession::SendText(const std::string& text) {
+    impl_->rec.Event(impl_->Us(), "user_text", {{"text", text}});
     if (impl_->ep) impl_->ep->Send(json{{"type", "text"}, {"text", text}}.dump());
 }
 
@@ -556,6 +596,9 @@ void ClientSession::Stop() {
     if (I.ctl_th.joinable()) I.ctl_th.join();
     I.mon.Stop();
     I.sink.ReleaseAll();
+    I.rec.Event(I.Us(), "end", {{"frames", stats_.frames.load()}, {"actions", stats_.actions.load()},
+                                {"dropped", stats_.dropped.load()}});
+    I.rec.Close();
 }
 
 }  // namespace hd

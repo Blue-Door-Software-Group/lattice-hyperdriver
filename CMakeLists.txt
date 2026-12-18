@@ -37,6 +37,7 @@ add_library(hd_core STATIC
   src/capture/wayland_capture.cpp
   src/capture/focus_watcher.cpp
   src/session/action_policy.cpp
+  src/session/recorder.cpp
   src/media/frame_encoder.cpp
   src/input/uinput_sink.cpp
   src/input/evdev_monitor.cpp
