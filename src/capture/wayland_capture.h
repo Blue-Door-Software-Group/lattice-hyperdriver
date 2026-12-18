@@ -1,0 +1,34 @@
+#pragma once
+
+// Screen capture on wlroots-family compositors (labwc, sway, ...) through the standard ext-image-copy-capture-v1
+// protocol. The compositor completes a capture only once the output has changed since the previous one, so Next()
+// returns changed frames only. Pixels arrive as 32-bit XRGB / ARGB or XBGR / ABGR (see RgbOrder) in a reused shm buffer.
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace hd::capture {
+
+class WaylandCapture {
+public:
+    WaylandCapture();
+    ~WaylandCapture();
+    // Connect to $WAYLAND_DISPLAY and capture output `output_name` ("" = the first one), cursor painted in.
+    bool Open(const std::string& output_name, std::string* err);
+    [[nodiscard]] int Width() const;
+    [[nodiscard]] int Height() const;
+    [[nodiscard]] const std::string& OutputName() const;
+    // memory order of a pixel: false B, G, R, X (XRGB8888 / ARGB8888); true R, G, B, X (XBGR8888 / ABGR8888)
+    [[nodiscard]] bool RgbOrder() const;
+    // Wait (up to timeout_ms) for the next changed frame. On success *px points at Height() rows of `*stride` bytes,
+    // valid until the next call.
+    bool Next(const uint8_t** px, int* stride, int timeout_ms, std::string* err);
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace hd::capture
