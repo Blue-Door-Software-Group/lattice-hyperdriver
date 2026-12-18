@@ -22,6 +22,8 @@
 #include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QProcessEnvironment>
+#include <QProcess>
 #include <QScreen>
 #include <QSocketNotifier>
 #include <QSpinBox>
@@ -142,10 +144,23 @@ QColor StateColor(const QString& s) {
     return QColor(90, 200, 120);  // watching
 }
 
-// ---- overlay: full screen, click-through ----
-class Overlay : public QWidget {
+// ---- overlay: full screen, click-through (ADR 0001 D12 Overlay, in its fallback order) ----
+// What the panel needs from an overlay: show the agent's state and words, and say where it draws (to mask those
+// regions out of the frames, FR-C-26).
+class OverlayIf {
 public:
-    Overlay() {
+    virtual ~OverlayIf() = default;
+    virtual void SetState(const QString& s) = 0;
+    virtual void SetSay(const QString& t, bool done) = 0;
+    [[nodiscard]] virtual std::vector<std::array<double, 4>> Masks() const = 0;
+};
+
+class Overlay : public QWidget, public OverlayIf {
+public:
+    // x11: an override-redirect X window (an X11 session, or the GNOME helper under XWayland): above other windows
+    // without a window manager's help, click-through through an empty input shape
+    explicit Overlay(bool x11 = false) {
+        if (x11) setWindowFlag(Qt::X11BypassWindowManagerHint, true);
         setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::WindowTransparentForInput | Qt::Tool);
         setAttribute(Qt::WA_TranslucentBackground);
         setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -173,18 +188,18 @@ public:
         setGeometry(QGuiApplication::primaryScreen()->geometry());
         show();
     }
-    void SetState(const QString& s) {
+    void SetState(const QString& s) override {
         std::fprintf(stderr, "state: %s\n", s.toUtf8().constData());
         state_ = s;
         update();
     }
-    void SetSay(const QString& t, bool done) {
+    void SetSay(const QString& t, bool done) override {
         say_ = t;
         if (done) fade_.start(8000);
         update();
     }
     // the regions this overlay draws on (fractions of the screen), for masking
-    std::vector<std::array<double, 4>> Masks() const {
+    std::vector<std::array<double, 4>> Masks() const override {
         std::vector<std::array<double, 4>> m;
         const double W = width(), H = height();
         if (W <= 0 || H <= 0) return m;
@@ -227,6 +242,101 @@ private:
     QString state_ = "disconnected", say_;
     QTimer fade_;
 };
+
+// GNOME Wayland has no layer-shell: the overlay runs as a helper process (this binary, --overlay-helper) on Qt's
+// xcb backend under XWayland, since one Qt process cannot use two display backends. JSON lines both ways:
+// to the helper {"state"} / {"say", "done"}; from it {"masks": [[x, y, w, h], ...]}.
+class OverlayHelper : public QObject, public OverlayIf {
+public:
+    bool Start(QString* err) {
+        p_.setProgram(QCoreApplication::applicationFilePath());
+        p_.setArguments({"--overlay-helper"});
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("QT_QPA_PLATFORM", "xcb");
+        p_.setProcessEnvironment(env);
+        p_.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        connect(&p_, &QProcess::readyReadStandardOutput, this, [this]() {
+            while (p_.canReadLine()) {
+                const auto o = QJsonDocument::fromJson(p_.readLine()).object();
+                if (!o.contains("masks")) continue;
+                std::vector<std::array<double, 4>> m;
+                for (const auto& r : o.value("masks").toArray()) {
+                    const auto a = r.toArray();
+                    if (a.size() == 4) m.push_back({a[0].toDouble(), a[1].toDouble(), a[2].toDouble(), a[3].toDouble()});
+                }
+                masks_ = m;
+            }
+        });
+        p_.start();
+        if (!p_.waitForStarted(3000)) {
+            *err = p_.errorString();
+            return false;
+        }
+        return true;
+    }
+    ~OverlayHelper() override {
+        if (p_.state() != QProcess::NotRunning) {
+            p_.closeWriteChannel();  // the helper quits at the end of its input
+            if (!p_.waitForFinished(1000)) p_.kill();
+        }
+    }
+    void SetState(const QString& s) override { Write(QJsonObject{{"state", s}}); }
+    void SetSay(const QString& t, bool done) override { Write(QJsonObject{{"say", t}, {"done", done}}); }
+    std::vector<std::array<double, 4>> Masks() const override { return masks_; }
+
+private:
+    void Write(const QJsonObject& o) {
+        if (p_.state() == QProcess::Running) p_.write(QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n");
+    }
+    QProcess p_;
+    std::vector<std::array<double, 4>> masks_;
+};
+
+// No overlay at all: the panel shows state and words (the last resort in the ADR's order).
+class NoOverlay : public OverlayIf {
+public:
+    void SetState(const QString&) override {}
+    void SetSay(const QString&, bool) override {}
+    std::vector<std::array<double, 4>> Masks() const override { return {}; }
+};
+
+// --overlay-helper: the overlay alone, driven by JSON lines on stdin; reports where it draws on stdout
+int RunOverlayHelper(QApplication& app) {
+    Overlay ov(/*x11=*/true);
+    ov.Place();
+    QSocketNotifier in(0, QSocketNotifier::Read);
+    QByteArray buf;
+    QObject::connect(&in, &QSocketNotifier::activated, &app, [&]() {
+        char chunk[4096];
+        const ssize_t n = read(0, chunk, sizeof(chunk));
+        if (n <= 0) {  // the app went away
+            QCoreApplication::quit();
+            return;
+        }
+        buf.append(chunk, static_cast<int>(n));
+        int nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+            const auto o = QJsonDocument::fromJson(buf.left(nl)).object();
+            buf.remove(0, nl + 1);
+            if (o.contains("state")) ov.SetState(o.value("state").toString());
+            if (o.contains("say")) ov.SetSay(o.value("say").toString(), o.value("done").toBool());
+        }
+    });
+    QString last;
+    QTimer t;
+    QObject::connect(&t, &QTimer::timeout, &app, [&]() {  // where we draw, whenever it changes
+        QJsonArray a;
+        for (const auto& m : ov.Masks()) a.append(QJsonArray{m[0], m[1], m[2], m[3]});
+        const QString line = QJsonDocument(QJsonObject{{"masks", a}}).toJson(QJsonDocument::Compact);
+        if (line != last) {
+            last = line;
+            std::printf("%s\n", line.toUtf8().constData());
+            std::fflush(stdout);
+        }
+    });
+    t.start(100);
+    return app.exec();
+}
 
 // ---- settings dialog ----
 class SettingsDialog : public QDialog {
@@ -332,7 +442,7 @@ private:
 // ---- the panel ----
 class Panel : public QWidget {
 public:
-    Panel(Overlay* ov) : ov_(ov) {
+    Panel(OverlayIf* ov) : ov_(ov) {
         setWindowTitle("Hyperdriver");
         settings_.Load();
         // opaque: a layer surface shows whatever is under it where the widget does not paint
@@ -664,7 +774,7 @@ private:
         }
     }
 
-    Overlay* ov_;
+    OverlayIf* ov_;
     Settings settings_;
     std::unique_ptr<hd::ClientSession> session_;
     QLabel *state_, *say_, *hint_, *heard_;
@@ -699,17 +809,36 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, OnSignal);
     }
     app.setApplicationName("hyperdriver");
-    Overlay ov;
-    ov.Place();
-    Panel panel(&ov);
-    panel.Place();
     bool connect_now = false;
-    QString first;
+    QString first, overlay = "auto";
     const QStringList args = app.arguments();
     for (int i = 1; i < args.size(); ++i) {
         if (args[i] == "--connect") connect_now = true;
         else if (args[i] == "--text" && i + 1 < args.size()) first = args[++i];
+        else if (args[i] == "--overlay" && i + 1 < args.size()) overlay = args[++i];
+        else if (args[i] == "--overlay-helper") return RunOverlayHelper(app);
     }
+    // the overlay, in the ADR's order: layer-shell (wlroots, KDE); an X11 window (X11 session); the XWayland helper
+    // (GNOME Wayland); none (the panel only)
+    const bool wayland = QGuiApplication::platformName() == "wayland";
+    const bool xcb = QGuiApplication::platformName() == "xcb";
+    if (overlay == "auto")
+        overlay = LayerShell() ? "layer" : xcb ? "x11" : (wayland && qEnvironmentVariableIsSet("DISPLAY")) ? "helper" : "none";
+    std::unique_ptr<OverlayIf> ov;
+    if (overlay == "layer" || overlay == "x11") {
+        auto o = std::make_unique<Overlay>(/*x11=*/overlay == "x11");
+        o->Place();
+        ov = std::move(o);
+    } else if (overlay == "helper") {
+        auto h = std::make_unique<OverlayHelper>();
+        QString err;
+        if (h->Start(&err)) ov = std::move(h);
+        else std::fprintf(stderr, "overlay helper: %s\n", err.toUtf8().constData());
+    }
+    if (!ov) ov = std::make_unique<NoOverlay>();
+    std::fprintf(stderr, "overlay: %s\n", overlay.toUtf8().constData());
+    Panel panel(ov.get());
+    panel.Place();
     panel.AutoStart(connect_now, first);
     return app.exec();
 }
