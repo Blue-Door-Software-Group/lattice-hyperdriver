@@ -7,10 +7,10 @@
 #include <string>
 #include <thread>
 
-#include "input/uinput_sink.h"
+#include "input/input_sink.h"
 
 int main(int argc, char** argv) {
-    hd::input::UinputSink sink;
+    hd::input::InputSink sink;
     std::string err;
     if (!sink.Open(&err)) {
         std::fprintf(stderr, "%s\n", err.c_str());

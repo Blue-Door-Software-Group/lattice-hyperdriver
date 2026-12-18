@@ -1,4 +1,4 @@
-#include "input/evdev_monitor.h"
+#include "input/input_monitor.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -15,9 +15,9 @@
 
 namespace hd::input {
 
-EvdevMonitor::~EvdevMonitor() { Stop(); }
+InputMonitor::~InputMonitor() { Stop(); }
 
-bool EvdevMonitor::Start(std::string* err) {
+bool InputMonitor::Start(std::string* err) {
     DIR* d = opendir("/dev/input");
     if (!d) {
         *err = "cannot list /dev/input";
@@ -28,12 +28,12 @@ bool EvdevMonitor::Start(std::string* err) {
     return true;
 }
 
-void EvdevMonitor::Stop() {
+void InputMonitor::Stop() {
     stop_ = true;
     if (th_.joinable()) th_.join();
 }
 
-void EvdevMonitor::Loop() {
+void InputMonitor::Loop() {
     std::map<std::string, int> open_fds;  // path -> fd
     auto rescan = [&]() {
         DIR* d = opendir("/dev/input");
@@ -134,7 +134,7 @@ void EvdevMonitor::Loop() {
     if (ino >= 0) close(ino);
 }
 
-int EvdevMonitor::KeyCode(const std::string& name) {
+int InputMonitor::KeyCode(const std::string& name) {
     static const std::pair<const char*, int> kKeys[] = {
         {"rightctrl", KEY_RIGHTCTRL}, {"rightalt", KEY_RIGHTALT}, {"f9", KEY_F9},       {"f10", KEY_F10},
         {"f11", KEY_F11},             {"f12", KEY_F12},           {"scrolllock", KEY_SCROLLLOCK},

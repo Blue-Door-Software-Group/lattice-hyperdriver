@@ -13,8 +13,8 @@
 #include "audio/audio_source.h"
 #include "capture/focus_watcher.h"
 #include "capture/screen_source.h"
-#include "input/evdev_monitor.h"
-#include "input/uinput_sink.h"
+#include "input/input_monitor.h"
+#include "input/input_sink.h"
 #include "media/frame_encoder.h"
 #include "net/quic.h"
 #include "protocol/protocol.h"
@@ -30,8 +30,8 @@ struct ClientSession::Impl {
     ClientOptions o;
     std::unique_ptr<net::Endpoint> ep;
     std::unique_ptr<capture::ScreenSource> cap;
-    input::UinputSink sink;
-    input::EvdevMonitor mon;
+    input::InputSink sink;
+    input::InputMonitor mon;
     std::unique_ptr<media::FrameEncoder> enc;
     int W = 0, H = 0;
     double fps = 10;
@@ -623,8 +623,8 @@ bool ClientSession::Start(std::string* err) {
         I.Log("screen capture: " + std::string(used == "portal" ? "desktop portal (ScreenCast)" : "compositor (ext-image-copy-capture)"));
     }
     if (!I.sink.Open(err)) return false;
-    I.mon.on_input = [&I](Clock::time_point now, input::EvdevMonitor::Kind k) {
-        using K = input::EvdevMonitor::Kind;
+    I.mon.on_input = [&I](Clock::time_point now, input::InputMonitor::Kind k) {
+        using K = input::InputMonitor::Kind;
         if (I.suspended || I.killed) return;
         if (k != K::kKey && I.pointer_over_ui) return;  // the user is using the panel, not the desktop
         if (k == K::kKey && I.ui_focused) return;        // typing into the panel (which already holds the agent)
@@ -646,7 +646,7 @@ bool ClientSession::Start(std::string* err) {
         I.Status("stopped");
     };
     if (!I.o.ptt_key.empty()) {
-        const int code = input::EvdevMonitor::KeyCode(I.o.ptt_key);
+        const int code = input::InputMonitor::KeyCode(I.o.ptt_key);
         if (code < 0) {
             *err = "unknown push-to-talk key " + I.o.ptt_key;
             return false;

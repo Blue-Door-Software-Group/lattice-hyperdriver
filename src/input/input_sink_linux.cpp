@@ -1,4 +1,8 @@
-#include "input/uinput_sink.h"
+#include "input/input_sink.h"
+
+#include <memory>
+
+#include <set>
 
 #include <fcntl.h>
 #include <linux/uinput.h>
@@ -121,7 +125,26 @@ bool CharKey(char c, int* key, bool* shift) {
 
 }  // namespace
 
-UinputSink::~UinputSink() {
+// the uinput devices behind InputSink
+struct InputSink::Impl {
+    ~Impl();
+    bool Open(std::string* err);
+    void Move(double fx, double fy);
+    void Click(int button, int count);
+    void Down(int button);
+    void Up(int button);
+    void Scroll(int dy, int dx);
+    bool Keys(const std::vector<std::string>& keys);
+    std::string Type(const std::string& text);
+    void ReleaseAll();
+    void Emit(int fd, int type, int code, int value);
+    void Sync(int fd);
+    int ptr_ = -1, kbd_ = -1;
+    std::set<int> held_ptr_, held_kbd_;
+};
+
+
+InputSink::Impl::~Impl() {
     ReleaseAll();
     for (int fd : {ptr_, kbd_})
         if (fd >= 0) {
@@ -130,7 +153,7 @@ UinputSink::~UinputSink() {
         }
 }
 
-bool UinputSink::Open(std::string* err) {
+bool InputSink::Impl::Open(std::string* err) {
     ptr_ = OpenDevice("Hyperdriver pointer", true, err);
     if (ptr_ < 0) return false;
     kbd_ = OpenDevice("Hyperdriver keyboard", false, err);
@@ -139,7 +162,7 @@ bool UinputSink::Open(std::string* err) {
     return true;
 }
 
-void UinputSink::Emit(int fd, int type, int code, int value) {
+void InputSink::Impl::Emit(int fd, int type, int code, int value) {
     input_event e{};
     e.type = static_cast<uint16_t>(type);
     e.code = static_cast<uint16_t>(code);
@@ -147,28 +170,28 @@ void UinputSink::Emit(int fd, int type, int code, int value) {
     (void)!write(fd, &e, sizeof(e));
 }
 
-void UinputSink::Sync(int fd) { Emit(fd, EV_SYN, SYN_REPORT, 0); }
+void InputSink::Impl::Sync(int fd) { Emit(fd, EV_SYN, SYN_REPORT, 0); }
 
-void UinputSink::Move(double fx, double fy) {
+void InputSink::Impl::Move(double fx, double fy) {
     fx = std::clamp(fx, 0.0, 1.0), fy = std::clamp(fy, 0.0, 1.0);
     Emit(ptr_, EV_ABS, ABS_X, static_cast<int>(fx * kAbsMax + 0.5));
     Emit(ptr_, EV_ABS, ABS_Y, static_cast<int>(fy * kAbsMax + 0.5));
     Sync(ptr_);
 }
 
-void UinputSink::Down(int b) {
+void InputSink::Impl::Down(int b) {
     Emit(ptr_, EV_KEY, kButtons[b], 1);
     Sync(ptr_);
     held_ptr_.insert(kButtons[b]);
 }
 
-void UinputSink::Up(int b) {
+void InputSink::Impl::Up(int b) {
     Emit(ptr_, EV_KEY, kButtons[b], 0);
     Sync(ptr_);
     held_ptr_.erase(kButtons[b]);
 }
 
-void UinputSink::Click(int b, int count) {
+void InputSink::Impl::Click(int b, int count) {
     for (int i = 0; i < count; ++i) {
         Down(b);
         Pause(12);
@@ -177,12 +200,12 @@ void UinputSink::Click(int b, int count) {
     }
 }
 
-void UinputSink::Scroll(int dy, int dx) {
+void InputSink::Impl::Scroll(int dy, int dx) {
     for (int i = 0; i < std::abs(dy); ++i) Emit(ptr_, EV_REL, REL_WHEEL, dy > 0 ? 1 : -1), Sync(ptr_), Pause(8);
     for (int i = 0; i < std::abs(dx); ++i) Emit(ptr_, EV_REL, REL_HWHEEL, dx > 0 ? 1 : -1), Sync(ptr_), Pause(8);
 }
 
-bool UinputSink::Keys(const std::vector<std::string>& keys) {
+bool InputSink::Impl::Keys(const std::vector<std::string>& keys) {
     std::vector<int> codes;
     for (auto k : keys) {
         std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -214,7 +237,7 @@ bool UinputSink::Keys(const std::vector<std::string>& keys) {
     return true;
 }
 
-std::string UinputSink::Type(const std::string& text) {
+std::string InputSink::Impl::Type(const std::string& text) {
     std::string skipped;
     for (char c : text) {
         int key;
@@ -232,7 +255,7 @@ std::string UinputSink::Type(const std::string& text) {
     return skipped;
 }
 
-void UinputSink::ReleaseAll() {
+void InputSink::Impl::ReleaseAll() {
     for (int c : held_ptr_) Emit(ptr_, EV_KEY, c, 0);
     if (ptr_ >= 0) Sync(ptr_);
     for (int c : held_kbd_) Emit(kbd_, EV_KEY, c, 0);
@@ -240,5 +263,17 @@ void UinputSink::ReleaseAll() {
     held_ptr_.clear();
     held_kbd_.clear();
 }
+
+InputSink::InputSink() : impl_(std::make_unique<Impl>()) {}
+InputSink::~InputSink() = default;
+bool InputSink::Open(std::string* err) { return impl_->Open(err); }
+void InputSink::Move(double fx, double fy) { impl_->Move(fx, fy); }
+void InputSink::Click(int button, int count) { impl_->Click(button, count); }
+void InputSink::Down(int button) { impl_->Down(button); }
+void InputSink::Up(int button) { impl_->Up(button); }
+void InputSink::Scroll(int dy, int dx) { impl_->Scroll(dy, dx); }
+bool InputSink::Keys(const std::vector<std::string>& keys) { return impl_->Keys(keys); }
+std::string InputSink::Type(const std::string& text) { return impl_->Type(text); }
+void InputSink::ReleaseAll() { impl_->ReleaseAll(); }
 
 }  // namespace hd::input

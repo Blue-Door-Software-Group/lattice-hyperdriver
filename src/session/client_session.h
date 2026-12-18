@@ -25,7 +25,7 @@ struct ClientOptions {
     // screen capture back end: "auto" (the compositor's ext-image-copy-capture, else the desktop portal), "wlr",
     // "portal" (xdg-desktop-portal ScreenCast + PipeWire: GNOME, KDE)
     std::string capture = "auto";
-    // push-to-talk key (FR-C-31; EvdevMonitor::KeyCode names, e.g. "rightctrl"; "" = none): the microphone streams
+    // push-to-talk key (FR-C-31; InputMonitor::KeyCode names, e.g. "rightctrl"; "" = none): the microphone streams
     // while it is held
     std::string ptt_key;
     // after an override, hand control back once the user has been idle this long (<= 0: only Carry on or a new

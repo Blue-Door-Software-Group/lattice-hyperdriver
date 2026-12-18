@@ -1,8 +1,9 @@
 #pragma once
 
-// Watches the physical keyboards and pointers (evdev, needs the `input` group) and skips our own uinput devices:
-// any physical input means the user is acting (override); Escape twice within 400 ms is the kill switch. Works the
-// same under any Wayland compositor or X11, and whatever window has focus.
+// Watches the user's own keyboards and pointers (ADR 0001 D12 InputMonitor) and skips the agent's injected input:
+// any physical input means the user is acting (override); Escape twice within 400 ms is the kill switch.
+// Linux (input_monitor_linux.cpp): evdev (needs the `input` group), skipping our own uinput devices; the same under
+// any Wayland compositor or X11, and whatever window has focus.
 
 #include <atomic>
 #include <chrono>
@@ -12,7 +13,7 @@
 
 namespace hd::input {
 
-class EvdevMonitor {
+class InputMonitor {
 public:
     using Clock = std::chrono::steady_clock;
     // what the user did: moved the pointer (or touched a touchpad), pressed a pointer button or turned the wheel, or
@@ -26,7 +27,7 @@ public:
     void SetPushToTalkKey(int code) { ptt_code_ = code; }  // evdev key code, -1: none
     static int KeyCode(const std::string& name);           // "rightctrl", "rightalt", "f9".."f12", "scrolllock",
                                                            // "pause", "menu"; -1 if unknown
-    ~EvdevMonitor();
+    ~InputMonitor();
     bool Start(std::string* err);
     void Stop();
     [[nodiscard]] Clock::time_point LastInput() const { return Clock::time_point(Clock::duration(last_.load())); }
@@ -37,6 +38,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<Clock::rep> last_{0};
     std::atomic<int> ptt_code_{-1};
+    void* native_ = nullptr;  // platform state (macOS: the event tap's run loop), owned by the platform file
 };
 
 }  // namespace hd::input

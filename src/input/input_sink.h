@@ -1,18 +1,20 @@
 #pragma once
 
-// Input injection through Linux uinput: an absolute pointer (like QEMU's USB tablet: libinput reports absolute
-// motion, the compositor maps it onto the output layout) and a keyboard. Needs write access to /dev/uinput.
+// Input injection (ADR 0001 D12 InputSink): an absolute pointer and a keyboard, the user's own devices untouched.
+// Linux (input_sink_linux.cpp): uinput, an absolute pointer like QEMU's USB tablet (libinput reports absolute motion,
+// the compositor maps it onto the output layout) and a keyboard; needs write access to /dev/uinput.
 // Every pressed key / button is released by ReleaseAll() (and on destruction): no stuck inputs.
 
-#include <set>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace hd::input {
 
-class UinputSink {
+class InputSink {
 public:
-    ~UinputSink();
+    InputSink();
+    ~InputSink();
     bool Open(std::string* err);
     // fx, fy in [0, 1] of the output layout (one display: the screen)
     void Move(double fx, double fy);
@@ -26,11 +28,10 @@ public:
     std::string Type(const std::string& text);
     void ReleaseAll();
 
+    struct Impl;
+
 private:
-    void Emit(int fd, int type, int code, int value);
-    void Sync(int fd);
-    int ptr_ = -1, kbd_ = -1;
-    std::set<int> held_ptr_, held_kbd_;
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace hd::input

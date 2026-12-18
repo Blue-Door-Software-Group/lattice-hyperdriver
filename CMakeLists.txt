@@ -42,8 +42,8 @@ add_library(hd_core STATIC
   src/session/recorder.cpp
   src/session/setup_check.cpp
   src/media/frame_encoder.cpp
-  src/input/uinput_sink.cpp
-  src/input/evdev_monitor.cpp
+  src/input/input_sink_linux.cpp
+  src/input/input_monitor_linux.cpp
   src/session/client_session.cpp
   src/audio/audio_source.cpp
   ${PROTO_SRCS})

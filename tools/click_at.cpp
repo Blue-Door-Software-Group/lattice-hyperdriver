@@ -5,14 +5,14 @@
 #include <string>
 #include <thread>
 
-#include "input/uinput_sink.h"
+#include "input/input_sink.h"
 
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: click_at FX FY [N]\n");
         return 2;
     }
-    hd::input::UinputSink s;
+    hd::input::InputSink s;
     std::string err;
     if (!s.Open(&err)) {
         std::fprintf(stderr, "%s\n", err.c_str());
