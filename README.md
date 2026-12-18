@@ -3,14 +3,21 @@
 The desktop client of Lattice Hyperdriver: it shows the agent the screen and executes its mouse and keyboard
 actions. The backend (`lattice_hyperdriver`) runs in [Lattice](https://github.com/Blue-Door-Software-Group/lattice).
 
-Status: R2 in progress. `hyperdriver-cli` is the headless client: Wayland capture (ext-image-copy-capture-v1), JPEG
-frames over QUIC, uinput input injection, physical-input override and an Escape-Escape kill switch.
+Status: R2 in progress.
+
+- `hyperdriver`: the desktop app. A panel docked bottom-right (connect, instructions, **Carry on**, **Stop**, **Watch
+  only**, what the agent says, activity log) and a click-through overlay (agent state, narration and questions). On
+  wlroots compositors (labwc, sway) and KDE both are layer-shell surfaces, and they are blanked out of the frames the
+  agent sees. Settings (backend host, certificate fingerprint, token, screen) live in
+  `~/.config/lattice-hyperdriver/client.json`.
+- `hyperdriver-cli`: the same client without UI (stdin lines are instructions).
+- `reaction_bench`: the end-to-end latency benchmark (red squares; paint to injected click).
 
 ## Requirements (Debian 13 / Raspberry Pi OS, Ubuntu with a wlroots compositor)
 
 ```bash
 sudo apt install build-essential cmake ninja-build pkg-config libwayland-dev wayland-protocols \
-  libturbojpeg0-dev libssl-dev nlohmann-json3-dev
+  libturbojpeg0-dev libssl-dev nlohmann-json3-dev qt6-base-dev qt6-wayland layer-shell-qt liblayershellqtinterface-dev
 ```
 
 - OpenSSL 3.5 or newer (native QUIC).
@@ -32,9 +39,14 @@ cmake -S . -B build -G Ninja && ninja -C build
     --text "first instruction"
 ```
 
-`lattice_hyperdriver` prints its certificate fingerprint and token when it starts. Lines typed on stdin are sent as
-further instructions. Moving the mouse or typing takes control back from the agent (it resumes once you have been
-idle for 3 s); pressing Escape twice stops it.
+```bash
+./build/hyperdriver            # first run: Settings… then Connect
+./build/hyperdriver --connect --text "first instruction"
+```
+
+`lattice_hyperdriver` prints its certificate fingerprint and token when it starts. Moving the mouse or typing takes
+control back from the agent: in the app it waits for **Carry on** (the CLI resumes after 3 s idle). Pressing Escape
+twice stops it.
 
 ## Protocol
 
