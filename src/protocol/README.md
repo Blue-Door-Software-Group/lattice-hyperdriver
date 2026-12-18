@@ -1,6 +1,6 @@
 # Hyperdriver protocol, version 1
 
-Pinned copy of Lattice `include/lattice/live/protocol` (Lattice commit 9e09c93); update both together.
+Pinned copy of Lattice `include/lattice/live/protocol` (Lattice branch hd/06-voice); update both together.
 
 Between the Hyperdriver Client (the controlled computer) and `lattice_hyperdriver` (the backend). Design: ADR 0001
 D10. Header-only C++ helpers: `protocol.h`.
@@ -14,6 +14,20 @@ D10. Header-only C++ helpers: `protocol.h`.
   (UTF-8, `\n`-terminated) with a `"type"`. Control messages never wait behind frames.
 - **Frame streams:** one client-initiated unidirectional stream per frame: a 48-byte `FrameHeader`, then the payload,
   then the stream ends. The backend keeps only the newest complete frame; either side may reset a stale one.
+
+- **Audio stream:** while the microphone is on, the client keeps one unidirectional stream open: a 16-byte
+  `AudioHeader`, then raw PCM (16 kHz mono signed 16-bit little-endian) as it is captured, in 20 ms (640-byte) or
+  similar pieces. Ending the stream turns the microphone off. Speech recognition runs on the backend (ADR D11).
+
+## Audio header (little-endian, 16 bytes)
+
+| Offset | Field | Type | Notes |
+|---|---|---|---|
+| 0 | magic | u32 | `HDAU` (0x55414448) |
+| 4 | version | u16 | 1 |
+| 6 | format | u16 | 1: s16le mono |
+| 8 | sample_rate | u32 | 16000 |
+| 12 | reserved | u32 | 0 |
 
 ## Frame header (little-endian, 48 bytes)
 
@@ -51,6 +65,7 @@ Backend to client:
 | `welcome` | `protocol`, `width`, `height` (frame size to send), `fps` (capture rate), `grid` (1000: coordinates are 0-999 of the frame) | session accepted |
 | `action` | `id`, `name` (Qwen computer_use action), `params` {`coordinate`: [x, y] on the 0-999 grid, `text`, `keys`, `pixels`, `time`, `status`} | execute now, then `report` |
 | `say` | `text`, `done` | narration / question for the overlay; streamed (done: final text) |
+| `transcript` | `text`, `final` | what speech recognition heard so far (final: the utterance ended and went to the agent) |
 | `status` | `state` ("watching" / "thinking" / "acting" / "paused" / "stopped"), `detail` | agent state |
 | `pong` | `t_us` (the ping's), `server_us` | clock sync |
 | `error` | `message` | fatal for the session |

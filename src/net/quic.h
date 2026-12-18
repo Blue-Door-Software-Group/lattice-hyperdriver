@@ -36,6 +36,11 @@ public:
 
     void Send(std::string line);                 // a control message (one JSON object, no newline)
     void SendFrame(std::vector<uint8_t> bytes);  // client: FrameHeader + payload on a new unidirectional stream
+    // client: microphone audio. The first call opens the audio stream (AudioHeader first); EndAudio() closes it.
+    void SendAudio(const int16_t* samples, size_t n);
+    void EndAudio();
+    // server: audio received since the last call (16 kHz mono); *ended: an audio stream finished
+    bool TakeAudio(std::vector<int16_t>* samples, bool* ended);
     bool PopLine(std::string* line);             // next control message, if any
     bool TakeFrame(std::vector<uint8_t>* bytes); // newest complete frame since the last take, if any
     void Wait(int timeout_ms);                   // until input arrives or the timeout passes

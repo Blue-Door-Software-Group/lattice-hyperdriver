@@ -10,14 +10,17 @@ Status: R2 in progress.
   wlroots compositors (labwc, sway) and KDE both are layer-shell surfaces, and they are blanked out of the frames the
   agent sees. Settings (backend host, certificate fingerprint, token, screen) live in
   `~/.config/lattice-hyperdriver/client.json`.
-- `hyperdriver-cli`: the same client without UI (stdin lines are instructions).
+- `hyperdriver-cli`: the same client without UI (stdin lines are instructions; `--mic` streams the microphone,
+  `--audio-file F.wav` plays a 16 kHz mono WAV as the microphone for tests).
+- Voice: the **Mic** button streams the default PipeWire microphone (16 kHz mono) to the backend, which transcribes
+  it (sherpa-onnx); what it heard is shown live, and the agent acts when you finish a sentence.
 - `reaction_bench`: the end-to-end latency benchmark (red squares; paint to injected click).
 
 ## Requirements (Debian 13 / Raspberry Pi OS, Ubuntu with a wlroots compositor)
 
 ```bash
 sudo apt install build-essential cmake ninja-build pkg-config libwayland-dev wayland-protocols \
-  libturbojpeg0-dev libssl-dev nlohmann-json3-dev qt6-base-dev qt6-wayland layer-shell-qt liblayershellqtinterface-dev
+  libturbojpeg0-dev libssl-dev nlohmann-json3-dev libpipewire-0.3-dev qt6-base-dev qt6-wayland layer-shell-qt liblayershellqtinterface-dev
 ```
 
 - OpenSSL 3.5 or newer (native QUIC).

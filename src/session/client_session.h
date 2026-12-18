@@ -36,11 +36,19 @@ public:
     std::function<void(const std::string& state)> on_status;              // watching / acting / paused / ...
     // an action as executed (fx, fy: its point on the captured output, 0..1; < 0 when it has none)
     std::function<void(const std::string& name, double fx, double fy, const std::string& status)> on_action;
+    // what speech recognition heard (final: the utterance ended and went to the agent)
+    std::function<void(const std::string& text, bool final)> on_transcript;
 
     explicit ClientSession(ClientOptions o);
     ~ClientSession();
     bool Start(std::string* err);  // connect, hello / welcome, start capture + control threads
     void SendText(const std::string& text);
+    // Voice (FR-C-31/32): stream the microphone (PipeWire; "" = default source) or, for tests, a 16 kHz mono WAV
+    // file at real time; the backend transcribes it.
+    bool StartMic(const std::string& target, std::string* err);
+    bool StartAudioFile(const std::string& path, std::string* err);
+    void StopMic();
+    [[nodiscard]] bool MicOn() const;
     // After an override (the user took control): hand control back to the agent ("carry on", FR-C-51).
     void Resume();
     [[nodiscard]] bool Suspended() const;
