@@ -20,6 +20,10 @@ Status: R2 (client), R3 (voice) and R4 safety rules built; see the open pull req
   PipeWire microphone (16 kHz mono) goes to the backend, which transcribes it (sherpa-onnx); a rough transcript is shown
   live, and when you finish a sentence the backend's accurate final pass (`--asr-final`) replaces it and the agent
   acts.
+- Where typing went: each `type` result tells the agent which field had the keyboard focus ("typed into text field
+  'Search'"), read from the accessibility API (Linux: AT-SPI, which needs `at-spi2-core`, standard on Ubuntu; macOS:
+  the Accessibility permission). It is kept ready in the background and never delays an action; when unknown, the
+  result just says nothing.
 - Microphone level: between sentences the client turns the system's microphone volume down when your voice clipped
   and up when it was too quiet (Settings → Voice; CLI `--no-auto-mic-level`), through WirePlumber's `wpctl` or
   `pactl`. Clipping cannot be fixed after the fact, so the level changes at the source; each change is logged.
