@@ -25,6 +25,9 @@ struct ClientOptions {
     // screen capture back end: "auto" (the compositor's ext-image-copy-capture, else the desktop portal), "wlr",
     // "portal" (xdg-desktop-portal ScreenCast + PipeWire: GNOME, KDE)
     std::string capture = "auto";
+    // push-to-talk key (FR-C-31; EvdevMonitor::KeyCode names, e.g. "rightctrl"; "" = none): the microphone streams
+    // while it is held
+    std::string ptt_key;
     double auto_resume_s = 3.0;    // after an override, resume once the user has been idle this long (<= 0: never)
     std::string client_name = "hyperdriver-client";
     PolicyConfig policy;           // limits, confirm-before-act categories, window deny list (D9)
@@ -49,6 +52,7 @@ public:
     std::function<void(const std::string& text, bool done)> on_say;       // narration / questions
     // where a finished narration points (FR-C-61): fx, fy on the captured output (0..1); called right after on_say
     std::function<void(double fx, double fy)> on_point;
+    std::function<void(bool talking)> on_ptt;  // the push-to-talk key went down / up
     std::function<void(const std::string& state)> on_status;              // watching / acting / paused / ...
     // an action as executed (fx, fy: its point on the captured output, 0..1; < 0 when it has none)
     std::function<void(const std::string& name, double fx, double fy, const std::string& status)> on_action;

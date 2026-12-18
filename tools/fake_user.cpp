@@ -3,6 +3,7 @@
 //   fake_user move N          N small relative mouse moves, 50 ms apart
 //   fake_user esc2            Escape twice within 400 ms (the kill switch)
 //   fake_user key NAME        press and release one key (evdev code number)
+//   fake_user hold CODE SECS  hold one key down for SECS seconds (push-to-talk)
 #include <fcntl.h>
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
@@ -26,7 +27,7 @@ static void Ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(m
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: fake_user move N | esc2 | key CODE\n");
+        std::fprintf(stderr, "usage: fake_user move N | esc2 | key CODE | hold CODE SECS\n");
         return 2;
     }
     const int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
@@ -37,7 +38,7 @@ int main(int argc, char** argv) {
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     ioctl(fd, UI_SET_KEYBIT, BTN_LEFT);
     ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT);
-    for (int k = KEY_ESC; k <= KEY_SPACE; ++k) ioctl(fd, UI_SET_KEYBIT, k);
+    for (int k = KEY_ESC; k <= KEY_COMPOSE; ++k) ioctl(fd, UI_SET_KEYBIT, k);  // incl. the push-to-talk keys
     ioctl(fd, UI_SET_EVBIT, EV_REL);
     ioctl(fd, UI_SET_RELBIT, REL_X);
     ioctl(fd, UI_SET_RELBIT, REL_Y);
@@ -66,6 +67,12 @@ int main(int argc, char** argv) {
     } else if (cmd == "key") {
         const int code = argc > 2 ? std::atoi(argv[2]) : KEY_A;
         Emit(fd, EV_KEY, code, 1), Sync(fd);
+        Emit(fd, EV_KEY, code, 0), Sync(fd);
+    } else if (cmd == "hold") {
+        const int code = argc > 2 ? std::atoi(argv[2]) : KEY_RIGHTCTRL;
+        const double secs = argc > 3 ? std::atof(argv[3]) : 1.0;
+        Emit(fd, EV_KEY, code, 1), Sync(fd);
+        Ms(static_cast<int>(secs * 1000));
         Emit(fd, EV_KEY, code, 0), Sync(fd);
     }
     Ms(200);

@@ -6,6 +6,7 @@
 //                   [--confirm type,send,delete,shortcut,all] [--deny-window SUBSTRING]... [--max-actions-per-s 10]
 //                   [--max-type-chars 400] [--max-drag 1.0] [--answer ask|approve|deny] [--answer-delay 1]
 //                   [--no-record] [--record-dir DIR] [--retention-days 7] [--mask X,Y,W,H]...
+// --ptt KEY: push-to-talk, the microphone streams while KEY is held (rightctrl, rightalt, f9-f12, scrolllock, pause)
 // --mask: a privacy mask, fractions of the screen (0..1), blacked out before frames are sent or recorded.
 // On stdin: an instruction, "c" (carry on after an override or a reconnect), or y / n for a confirmation.
 // Confirmations (an action waiting for approval) are answered on stdin with "y" or "n" (--answer ask, the default),
@@ -37,6 +38,7 @@ int main(int argc, char** argv) {
         else if (a == "--token") o.token = next();
         else if (a == "--output") o.output = next();
         else if (a == "--capture") o.capture = next();
+        else if (a == "--ptt") o.ptt_key = next();
         else if (a == "--text") first = next();
         else if (a == "--seconds") seconds = std::stod(next());
         else if (a == "--auto-resume") o.auto_resume_s = std::stod(next());

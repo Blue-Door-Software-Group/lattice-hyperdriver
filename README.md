@@ -15,8 +15,10 @@ Status: R2 (client), R3 (voice) and R4 safety rules built; see the open pull req
   on Qt's xcb backend under XWayland; with none of these, the panel alone.
 - `hyperdriver-cli`: the same client without UI (stdin lines are instructions; `--mic` streams the microphone,
   `--audio-file F.wav` plays a 16 kHz mono WAV as the microphone for tests).
-- Voice: the **Mic** button streams the default PipeWire microphone (16 kHz mono) to the backend, which transcribes
-  it (sherpa-onnx); what it heard is shown live, and the agent acts when you finish a sentence.
+- Voice: **push to talk** by default: hold Right Ctrl (Settings → Voice; CLI `--ptt rightctrl`) and speak; the key
+  is not counted as taking control. The **Mic** button keeps listening until turned off. Either way the default
+  PipeWire microphone (16 kHz mono) goes to the backend, which transcribes it (sherpa-onnx); what it heard is shown
+  live, and the agent acts when you finish a sentence.
 - Safety (Settings → Safety; CLI flags in `src/app/cli.cpp`):
   - **Ask me before**: typing, sending (Enter), deleting, keyboard shortcuts, or every action. The panel shows the
     action with Allow / Deny. The backend also holds some actions for approval itself, such as card numbers,
