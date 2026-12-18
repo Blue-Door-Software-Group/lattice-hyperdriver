@@ -35,6 +35,9 @@ struct ClientSession::Impl {
     Clock::time_point t0;
     std::thread cap_th, ctl_th;
     std::atomic<bool> stop{false}, suspended{false}, killed{false}, watch_only{false}, ui_focused{false};
+    // FR-C-27: the screen changed size; frames and input actions wait until the backend's new welcome
+    std::atomic<bool> geometry_wait{false};
+    std::atomic<int> new_w{0}, new_h{0};  // the frame size from that welcome (capture thread applies it)
     std::mutex mask_mu, mic_mu;
     std::unique_ptr<audio::AudioSource> mic;
     std::vector<std::array<double, 4>> masks;
@@ -67,20 +70,39 @@ struct ClientSession::Impl {
         Clock::time_point last_send = Clock::now() - std::chrono::seconds(1);
         uint64_t id = 0;
         std::vector<uint8_t> jpeg;
+        int geo_seen = cap.GeometryGeneration();
         while (!stop) {
+            if (const int nw = new_w.exchange(0); nw > 0) {  // the backend acknowledged the new screen
+                W = nw;
+                H = new_h.load();
+                enc = std::make_unique<media::FrameEncoder>(W, H);
+                geometry_wait = false;
+                Log("backend acknowledged the new screen: frames " + std::to_string(W) + "x" + std::to_string(H));
+                Status("watching");
+            }
             const uint8_t* px = nullptr;
             int stride = 0;
             std::string err;
             // at most fps frames per second: wait out the interval, then take the newest changed frame
             const auto due = last_send + std::chrono::duration_cast<Clock::duration>(interval);
             if (Clock::now() < due) std::this_thread::sleep_until(due);
-            if (!cap.Next(&px, &stride, 100, &err)) {
+            const bool got = cap.Next(&px, &stride, 100, &err);
+            if (cap.GeometryGeneration() != geo_seen) {  // the screen changed size (FR-C-27)
+                geo_seen = cap.GeometryGeneration();
+                geometry_wait = true;
+                ep->Send(json{{"type", "geometry"}, {"screen", {{"width", cap.Width()}, {"height", cap.Height()}}}}.dump());
+                Log("screen changed to " + std::to_string(cap.Width()) + "x" + std::to_string(cap.Height()) +
+                    ": actions wait for the backend");
+                Status("paused");
+            }
+            if (!got) {
                 if (!err.empty()) {
                     Log("capture: " + err);
                     std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 }
                 continue;
             }
+            if (geometry_wait) continue;  // no frames at the old size, and none at the new one until acknowledged
             const auto at = Clock::now();
             std::vector<std::array<double, 4>> m;
             {
@@ -216,6 +238,10 @@ struct ClientSession::Impl {
             } else if (watch_only && ActionPolicy::IsInput(name)) {
                 status = "refused";
                 reason = "watch-only mode: the user only wants you to look and talk";
+            } else if (geometry_wait && ActionPolicy::IsInput(name)) {
+                status = "dropped";
+                reason = "the screen changed size; waiting for the new screen";
+                ++self->stats_.dropped;
             } else if (ui_focused && ActionPolicy::IsInput(name) && !pending) {
                 status = "dropped";
                 reason = "the user is typing in the Hyperdriver panel";
@@ -339,6 +365,9 @@ struct ClientSession::Impl {
                     if (self->on_transcript) self->on_transcript(j.value("text", ""), j.value("final", false));
                 } else if (t == "status") {
                     Status(j.value("state", ""));
+                } else if (t == "welcome") {  // after a geometry change: the frame size for the new screen
+                    new_h = j.value("height", 0);
+                    new_w = j.value("width", 0);
                 } else if (t == "pong") {
                     // heartbeat reply
                 } else if (t == "error") {

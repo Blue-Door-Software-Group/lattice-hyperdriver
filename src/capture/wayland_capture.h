@@ -21,6 +21,9 @@ public:
     [[nodiscard]] const std::string& OutputName() const;
     // memory order of a pixel: false B, G, R, X (XRGB8888 / ARGB8888); true R, G, B, X (XBGR8888 / ABGR8888)
     [[nodiscard]] bool RgbOrder() const;
+    // +1 every time the output changes size (resolution, scale) mid-session; Width / Height then report the new size
+    // (FR-C-27). A Next() that fails because of the change returns false with an empty *err.
+    [[nodiscard]] int GeometryGeneration() const;
     // Wait (up to timeout_ms) for the next changed frame. On success *px points at Height() rows of `*stride` bytes,
     // valid until the next call.
     bool Next(const uint8_t** px, int* stride, int timeout_ms, std::string* err);

@@ -52,16 +52,17 @@ Client to backend:
 | `hello` | `protocol` (1), `token`, `screen` {`width`, `height`}, `tier` ("fast" / "standard"), `client` (name/version) | first message |
 | `text` | `text`, `t_us` | typed (or recognised) user words |
 | `report` | `id`, `status` ("executed" / "dropped" / "refused" / "held"), `t_us`, `reason` | what happened to an action or a pending action; "held" is interim: the client is asking the user first (its own confirm-before-act categories) and sends the final report later |
+| `geometry` | `screen` {`width`, `height`} | the captured screen changed size mid-session (FR-C-27); the client sends no frames and runs no input actions until the backend's next `welcome` |
 | `focus` | `sensitive` (bool) | a sensitive field (e.g. a password box) has or lost focus; typing while it is set is held |
 | `user` | `state` ("override_start" / "override_end" / "pause" / "resume" / "kill") | the user took or returned control |
-| `ping` | `t_us` | clock sync |
+| `ping` | `t_us` | clock sync and heartbeat (every second): a connection silent for 3 s can be replaced by a new one |
 | `bye` | | end of session |
 
 Backend to client:
 
 | type | fields | meaning |
 |---|---|---|
-| `welcome` | `protocol`, `width`, `height` (frame size to send), `fps` (capture rate), `grid` (1000: coordinates are 0-999 of the frame) | session accepted |
+| `welcome` | `protocol`, `width`, `height` (frame size to send), `fps` (capture rate), `grid` (1000: coordinates are 0-999 of the frame) | session accepted; sent again after a `geometry` change with the new frame size (the agent continues the user's task on the new screen) |
 | `action` | `id`, `name` (Qwen computer_use action), `params` {`coordinate`: [x, y] on the 0-999 grid, `text`, `keys`, `pixels`, `time`, `status`} | execute now, then `report` |
 | `pending` | `id`, `name`, `params`, `reason` | an action held for confirmation (ADR D9): show it with the reason; execute it only if the user approves, then `report` it ("executed", or "refused" with reason "the user declined") |
 | `say` | `text`, `done` | narration / question for the overlay; streamed (done: final text) |

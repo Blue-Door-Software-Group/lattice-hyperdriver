@@ -33,9 +33,11 @@ struct WaylandCapture::Impl {
     ext_image_capture_source_v1* source = nullptr;
     ext_image_copy_capture_session_v1* session = nullptr;
     int w = 0, h = 0;
+    int geometry_gen = 0;  // +1 each time the capture size changes
     bool rgb_order = false;
     std::vector<uint32_t> shm_formats;
     bool constraints_done = false, stopped = false;
+    bool resized = false;  // new constraints arrived after the first set (the output's size or format changed)
 
     // the capture buffer
     int fd = -1;
@@ -58,6 +60,8 @@ struct WaylandCapture::Impl {
         if (source) ext_image_capture_source_v1_destroy(source);
         if (display) wl_display_disconnect(display);
     }
+
+    bool MakeBuffer(std::string* err);  // (re)allocate the capture buffer for the current constraints
 
     // dispatch with a timeout: false on timeout or error
     bool Dispatch(int timeout_ms) {
@@ -105,15 +109,28 @@ const wl_registry_listener kRegistry = {Global, GlobalRemove};
 
 void SessionBufferSize(void* data, ext_image_copy_capture_session_v1*, uint32_t w, uint32_t h) {
     auto* I = static_cast<WaylandCapture::Impl*>(data);
+    if (I->constraints_done) {  // a new set of constraints: start over
+        I->constraints_done = false;
+        I->shm_formats.clear();
+    }
     I->w = static_cast<int>(w);
     I->h = static_cast<int>(h);
 }
 void SessionShmFormat(void* data, ext_image_copy_capture_session_v1*, uint32_t f) {
-    static_cast<WaylandCapture::Impl*>(data)->shm_formats.push_back(f);
+    auto* I = static_cast<WaylandCapture::Impl*>(data);
+    if (I->constraints_done) {
+        I->constraints_done = false;
+        I->shm_formats.clear();
+    }
+    I->shm_formats.push_back(f);
 }
 void SessionDmabufDevice(void*, ext_image_copy_capture_session_v1*, wl_array*) {}
 void SessionDmabufFormat(void*, ext_image_copy_capture_session_v1*, uint32_t, wl_array*) {}
-void SessionDone(void* data, ext_image_copy_capture_session_v1*) { static_cast<WaylandCapture::Impl*>(data)->constraints_done = true; }
+void SessionDone(void* data, ext_image_copy_capture_session_v1*) {
+    auto* I = static_cast<WaylandCapture::Impl*>(data);
+    if (I->buffer) I->resized = true;  // constraints after the buffer exists: it must be made again
+    I->constraints_done = true;
+}
 void SessionStopped(void* data, ext_image_copy_capture_session_v1*) { static_cast<WaylandCapture::Impl*>(data)->stopped = true; }
 const ext_image_copy_capture_session_v1_listener kSession = {SessionBufferSize, SessionShmFormat, SessionDmabufDevice,
                                                              SessionDmabufFormat, SessionDone, SessionStopped};
@@ -135,6 +152,7 @@ const ext_image_copy_capture_frame_v1_listener kFrame = {FrameTransform, FrameDa
 WaylandCapture::WaylandCapture() : impl_(std::make_unique<Impl>()) {}
 WaylandCapture::~WaylandCapture() = default;
 int WaylandCapture::Width() const { return impl_->w; }
+int WaylandCapture::GeometryGeneration() const { return impl_->geometry_gen; }
 int WaylandCapture::Height() const { return impl_->h; }
 const std::string& WaylandCapture::OutputName() const { return impl_->output_name; }
 bool WaylandCapture::RgbOrder() const { return impl_->rgb_order; }
@@ -175,6 +193,14 @@ bool WaylandCapture::Open(const std::string& want, std::string* err) {
             *err = "no capture constraints from the compositor";
             return false;
         }
+    return I.MakeBuffer(err);
+}
+
+bool WaylandCapture::Impl::MakeBuffer(std::string* err) {
+    Impl& I = *this;
+    if (I.buffer) wl_buffer_destroy(I.buffer), I.buffer = nullptr;
+    if (I.mem) munmap(I.mem, I.mem_size), I.mem = nullptr;
+    if (I.fd >= 0) close(I.fd), I.fd = -1;
     uint32_t fmt = 0;
     bool ok = false;
     for (uint32_t f : I.shm_formats)
@@ -216,6 +242,16 @@ bool WaylandCapture::Next(const uint8_t** px, int* stride, int timeout_ms, std::
         *err = "capture session stopped by the compositor";
         return false;
     }
+    if (I.resized && !I.frame) {  // the output changed size: a new buffer, and the caller hears of it once
+        while (!I.constraints_done && !I.stopped)
+            if (!I.Dispatch(2000)) {
+                *err = "no capture constraints from the compositor after a change";
+                return false;
+            }
+        I.resized = false;
+        if (!I.MakeBuffer(err)) return false;
+        ++I.geometry_gen;
+    }
     if (!I.frame) {  // request the next frame
         I.frame = ext_image_copy_capture_session_v1_create_frame(I.session);
         ext_image_copy_capture_frame_v1_add_listener(I.frame, &kFrame, &I);
@@ -230,6 +266,10 @@ bool WaylandCapture::Next(const uint8_t** px, int* stride, int timeout_ms, std::
     const bool ok = I.frame_ready;
     ext_image_copy_capture_frame_v1_destroy(I.frame);
     I.frame = nullptr;
+    if (!ok && I.fail_reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
+        I.resized = true;  // new constraints are on their way (or here): the next call makes the new buffer
+        return false;
+    }
     if (!ok) {
         *err = "capture failed (reason " + std::to_string(I.fail_reason) + ")";
         return false;
