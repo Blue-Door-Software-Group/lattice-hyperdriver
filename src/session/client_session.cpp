@@ -538,7 +538,7 @@ bool ClientSession::Start(std::string* err) {
         I.Log("physical input: the user has control");
         I.Status("paused");
     };
-    I.mon.on_kill = [&I, this]() {
+    I.mon.on_kill = [&I]() {
         I.killed = true;
         I.sink.ReleaseAll();
         if (I.ep) I.ep->Send(json{{"type", "user"}, {"state", "kill"}}.dump());

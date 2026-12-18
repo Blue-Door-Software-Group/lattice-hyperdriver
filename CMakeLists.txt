@@ -68,6 +68,12 @@ if(HD_LINUX)
   target_include_directories(hd_core PUBLIC ${GEN})
   target_link_libraries(hd_core PUBLIC PkgConfig::WAYLAND PkgConfig::PIPEWIRE PkgConfig::SYSTEMD)
 endif()
+if(HD_MAC)
+  target_sources(hd_core PRIVATE src/capture/screen_source_mac.mm)
+  set_source_files_properties(src/capture/screen_source_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(hd_core PUBLIC "-framework Foundation" "-framework CoreGraphics" "-framework CoreMedia"
+                                       "-framework CoreVideo" "-framework ScreenCaptureKit")
+endif()
 target_compile_options(hd_core PRIVATE -O3 -Wall)
 
 # the client needs every platform back end; until the macOS ones exist (docs/mac-client.md) it is Linux only
@@ -75,6 +81,8 @@ set(HD_CLIENT ${HD_LINUX})
 
 add_executable(policy_check tools/policy_check.cpp)
 target_link_libraries(policy_check PRIVATE hd_core)
+add_executable(capture_probe tools/capture_probe.cpp)
+target_link_libraries(capture_probe PRIVATE hd_core)
 
 if(HD_CLIENT)
   add_executable(hyperdriver-cli src/app/cli.cpp)
