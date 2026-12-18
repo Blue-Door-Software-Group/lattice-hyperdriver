@@ -46,6 +46,7 @@ add_library(hd_core STATIC
   src/input/evdev_monitor.cpp
   src/session/client_session.cpp
   src/audio/audio_source.cpp
+  src/audio/mic_level.cpp
   ${PROTO_SRCS})
 target_include_directories(hd_core PUBLIC ${CMAKE_SOURCE_DIR}/src ${GEN})
 target_link_libraries(hd_core PUBLIC PkgConfig::SSL PkgConfig::WAYLAND PkgConfig::TURBOJPEG PkgConfig::PIPEWIRE PkgConfig::SYSTEMD nlohmann_json::nlohmann_json Threads::Threads)
@@ -59,6 +60,8 @@ add_executable(click_at tools/click_at.cpp)
 target_link_libraries(click_at PRIVATE hd_core)
 add_executable(focus_probe tools/focus_probe.cpp)
 target_link_libraries(focus_probe PRIVATE hd_core)
+add_executable(mic_level_check tools/mic_level_check.cpp)
+target_link_libraries(mic_level_check PRIVATE hd_core)
 add_executable(policy_check tools/policy_check.cpp)
 target_link_libraries(policy_check PRIVATE hd_core)
 add_executable(fake_user tools/fake_user.cpp)
