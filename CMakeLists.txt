@@ -75,14 +75,13 @@ if(HD_LINUX)
   target_link_libraries(hd_core PUBLIC PkgConfig::WAYLAND PkgConfig::PIPEWIRE PkgConfig::SYSTEMD)
 endif()
 if(HD_MAC)
-  # written: capture, computer description, setup check; pending (watch only until then): input, monitor, focus,
-  # microphone (src/platform_pending_mac.mm)
+  # pending (src/platform_pending_mac.mm): focus watcher, microphone
   set(HD_MAC_SRCS src/capture/screen_source_mac.mm src/session/environment_mac.mm src/session/setup_check_mac.mm
-                  src/platform_pending_mac.mm)
+                  src/input/input_sink_mac.mm src/input/input_monitor_mac.mm src/platform_pending_mac.mm)
   target_sources(hd_core PRIVATE ${HD_MAC_SRCS})
   set_source_files_properties(${HD_MAC_SRCS} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   target_link_libraries(hd_core PUBLIC "-framework Foundation" "-framework AppKit" "-framework ApplicationServices"
-                                       "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia"
+                                       "-framework AVFoundation" "-framework Carbon" "-framework CoreGraphics" "-framework CoreMedia"
                                        "-framework CoreVideo" "-framework ScreenCaptureKit")
 endif()
 target_compile_options(hd_core PRIVATE -O3 -Wall)
@@ -123,6 +122,17 @@ if(Qt6_FOUND)
   if(HD_CLIENT)
     add_executable(hyperdriver src/app/app.cpp)
     target_link_libraries(hyperdriver PRIVATE hd_core Qt6::Widgets)
+    if(HD_MAC)  # the gate tests' stand-ins (a bundle too: posting events needs Accessibility, ssh never has it)
+      add_executable(hd-tools MACOSX_BUNDLE tools/hd_tools_mac.cpp)
+      target_link_libraries(hd-tools PRIVATE hd_core Qt6::Widgets)
+      set_target_properties(hd-tools PROPERTIES MACOSX_BUNDLE_GUI_IDENTIFIER dev.lattice.hyperdriver.tools
+                            MACOSX_BUNDLE_BUNDLE_NAME hd-tools)
+      add_custom_command(TARGET hd-tools POST_BUILD
+                         COMMAND ${CMAKE_SOURCE_DIR}/packaging/macos/sign.sh "${HD_CODESIGN_IDENTITY}"
+                                 $<TARGET_BUNDLE_DIR:hd-tools> "${HD_CODESIGN_KEYCHAIN}"
+                                 "${HD_CODESIGN_KEYCHAIN_PASSWORD_FILE}"
+                         COMMENT "signing hd-tools.app")
+    endif()
     if(HD_MAC)  # an app bundle: macOS ties the privacy permissions to it (signed in place, see docs/mac-client.md)
       target_sources(hyperdriver PRIVATE src/app/mac_focus.mm)
       set_source_files_properties(src/app/mac_focus.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

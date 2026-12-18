@@ -31,6 +31,9 @@ public:
     bool Start(std::string* err);
     void Stop();
     [[nodiscard]] Clock::time_point LastInput() const { return Clock::time_point(Clock::duration(last_.load())); }
+    // for the platform files: the user's input just now; the push-to-talk key code
+    void Touch(Clock::time_point t) { last_ = t.time_since_epoch().count(); }
+    [[nodiscard]] int PushToTalkKey() const { return ptt_code_.load(); }
 
 private:
     void Loop();
