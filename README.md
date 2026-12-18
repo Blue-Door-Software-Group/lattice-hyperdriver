@@ -21,7 +21,7 @@ Status: R2 (client), R3 (voice) and R4 safety rules built; see the open pull req
   live, and when you finish a sentence the backend's accurate final pass (`--asr-final`) replaces it and the agent
   acts.
 - Safety (Settings → Safety; CLI flags in `src/app/cli.cpp`):
-  - **Ask me before**: typing, sending (Enter), deleting, keyboard shortcuts, or every action. The panel shows the
+  - **Ask me before**: typing, sending (Enter), deleting, keyboard shortcuts, or every action (default: deleting only). The panel shows the
     action with Allow / Deny. The backend also holds some actions for approval itself, such as card numbers,
     secrets, destructive shell commands and session keys like super+L. A question nobody answers is declined after
     60 s.

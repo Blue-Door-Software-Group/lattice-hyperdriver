@@ -67,7 +67,7 @@ struct Settings {
     QString host = "127.0.0.1", pin, token, output;
     int port = 47800;
     // safety (D9): confirm-before-act categories, window deny list, limits
-    QStringList confirm{"send", "delete"}, deny_windows;
+    QStringList confirm{"delete"}, deny_windows;  // Enter is how the agent browses: asking each time is too much
     double max_actions_per_s = 10;
     int max_type_chars = 400;
     // diagnostics recording (FR-C-70) and privacy masks (FR-C-25: "x y w h" in percent of the screen, ";"-separated)
