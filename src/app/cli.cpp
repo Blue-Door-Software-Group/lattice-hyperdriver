@@ -8,6 +8,7 @@
 //                   [--no-record] [--record-dir DIR] [--retention-days 7] [--mask X,Y,W,H]...
 // --check: report what this computer still needs (uinput, input group, capture, microphone) and exit
 // --ptt KEY: push-to-talk, the microphone streams while KEY is held (rightctrl, rightalt, f9-f12, scrolllock, pause)
+// --no-auto-mic-level: leave the system microphone volume alone (default: adjusted between sentences)
 // --mask: a privacy mask, fractions of the screen (0..1), blacked out before frames are sent or recorded.
 // On stdin: an instruction, "c" (carry on after an override or a reconnect), or y / n for a confirmation.
 // Confirmations (an action waiting for approval) are answered on stdin with "y" or "n" (--answer ask, the default),
@@ -41,6 +42,7 @@ int main(int argc, char** argv) {
         else if (a == "--output") o.output = next();
         else if (a == "--capture") o.capture = next();
         else if (a == "--ptt") o.ptt_key = next();
+        else if (a == "--no-auto-mic-level") o.auto_mic_level = false;
         else if (a == "--check") {  // FR-C-04: what this computer still needs
             const auto items = hd::CheckSetup();
             std::printf("%s", hd::FormatSetup(items).c_str());
