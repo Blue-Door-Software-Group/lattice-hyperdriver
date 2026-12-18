@@ -3,6 +3,7 @@
 //   user move N | user click FX FY | user esc2 | user key NAME | user hold NAME SECS
 //       the person at the computer: events WITHOUT the injected marker (the monitor must see them as the user)
 //   click-at FX FY [N]   the agent: InputSink (marked), N clicks at fractions of the main display
+//   click-grid N MS      the agent: one click at each point of an N x N grid (fractions 0.1 .. 0.9), MS apart
 //   probe SECS FILE      a full-screen window that writes each click it receives ("fx fy" per line) to FILE
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
@@ -10,6 +11,7 @@
 #include <QApplication>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QScreen>
 #include <QTimer>
 #include <QWidget>
 
@@ -132,12 +134,34 @@ private:
     QPointF last_{-50, -50};
 };
 
+int ClickGrid(int argc, char** argv) {
+    const int n = argc > 2 ? std::stoi(argv[2]) : 5, ms = argc > 3 ? std::stoi(argv[3]) : 300;
+    hd::input::InputSink s;
+    std::string err;
+    if (!s.Open(&err)) {
+        std::fprintf(stderr, "click-grid: %s\n", err.c_str());
+        return 1;
+    }
+    for (int r = 0; r < n; ++r)
+        for (int c = 0; c < n; ++c) {
+            const double fx = 0.1 + 0.8 * c / (n - 1), fy = 0.1 + 0.8 * r / (n - 1);
+            s.Move(fx, fy);
+            Sleep(30);
+            s.Click(0, 1);
+            std::printf("%.4f %.4f\n", fx, fy);
+            std::fflush(stdout);
+            Sleep(ms);
+        }
+    return 0;
+}
+
 int RunProbe(int argc, char** argv) {
     if (argc < 4) return 2;
     QApplication app(argc, argv);
     Probe w(argv[3]);
     w.setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
-    w.showFullScreen();
+    w.setGeometry(w.screen()->geometry());  // the whole screen, without a fullscreen Space of its own
+    w.show();
     w.raise();
     w.activateWindow();
     QTimer::singleShot(static_cast<int>(std::stod(argv[2]) * 1000), &app, &QApplication::quit);
@@ -150,6 +174,7 @@ int main(int argc, char** argv) {
     const std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "user") return User(argc, argv);
     if (cmd == "click-at") return ClickAt(argc, argv);
+    if (cmd == "click-grid") return ClickGrid(argc, argv);
     if (cmd == "probe") return RunProbe(argc, argv);
     std::fprintf(stderr, "hd-tools: user ... | click-at FX FY [N] | probe SECS FILE\n");
     return 2;
