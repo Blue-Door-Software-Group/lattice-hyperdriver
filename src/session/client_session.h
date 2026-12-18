@@ -47,6 +47,8 @@ class ClientSession {
 public:
     std::function<void(const std::string&)> on_log;                       // human-readable events
     std::function<void(const std::string& text, bool done)> on_say;       // narration / questions
+    // where a finished narration points (FR-C-61): fx, fy on the captured output (0..1); called right after on_say
+    std::function<void(double fx, double fy)> on_point;
     std::function<void(const std::string& state)> on_status;              // watching / acting / paused / ...
     // an action as executed (fx, fy: its point on the captured output, 0..1; < 0 when it has none)
     std::function<void(const std::string& name, double fx, double fy, const std::string& status)> on_action;
