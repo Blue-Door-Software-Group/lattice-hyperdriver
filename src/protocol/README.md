@@ -1,0 +1,59 @@
+# Hyperdriver protocol, version 1
+
+Pinned copy of Lattice `include/lattice/live/protocol` (Lattice commit 9e09c93); update both together.
+
+Between the Hyperdriver Client (the controlled computer) and `lattice_hyperdriver` (the backend). Design: ADR 0001
+D10. Header-only C++ helpers: `protocol.h`.
+
+## Transport
+
+- QUIC (RFC 9000) over UDP, TLS 1.3, ALPN `hyperdriver/1`, default port 47800.
+- The backend presents a self-signed certificate; the client pins its SHA-256 fingerprint (printed by the backend on
+  start). Every session starts with a `hello` carrying the backend's access token.
+- **Control stream:** the client opens one bidirectional stream first. Each message is one JSON object on one line
+  (UTF-8, `\n`-terminated) with a `"type"`. Control messages never wait behind frames.
+- **Frame streams:** one client-initiated unidirectional stream per frame: a 48-byte `FrameHeader`, then the payload,
+  then the stream ends. The backend keeps only the newest complete frame; either side may reset a stale one.
+
+## Frame header (little-endian, 48 bytes)
+
+| Offset | Field | Type | Notes |
+|---|---|---|---|
+| 0 | magic | u32 | `HDFR` (0x52464448) |
+| 4 | version | u16 | 1 |
+| 6 | flags | u16 | bit 0: unchanged since the previous frame (no payload) |
+| 8 | frame_id | u64 | increasing |
+| 16 | t_capture_us | i64 | capture time, microseconds since the client's session start |
+| 24 | cursor_x, cursor_y | i32, i32 | pointer in frame pixels, -1 if unknown |
+| 32 | width, height | u16, u16 | must equal the negotiated size |
+| 36 | format | u8 | 1 JPEG (baseline, RGB), 2 raw RGB (loopback only) |
+| 37 | reserved | 3 bytes | 0 |
+| 40 | payload_bytes | u32 | |
+| 44 | reserved | u32 | 0 |
+
+## Control messages
+
+Client to backend:
+
+| type | fields | meaning |
+|---|---|---|
+| `hello` | `protocol` (1), `token`, `screen` {`width`, `height`}, `tier` ("fast" / "standard"), `client` (name/version) | first message |
+| `text` | `text`, `t_us` | typed (or recognised) user words |
+| `report` | `id`, `status` ("executed" / "dropped" / "refused"), `t_us`, `reason` | what happened to an action |
+| `user` | `state` ("override_start" / "override_end" / "pause" / "resume" / "kill") | the user took or returned control |
+| `ping` | `t_us` | clock sync |
+| `bye` | | end of session |
+
+Backend to client:
+
+| type | fields | meaning |
+|---|---|---|
+| `welcome` | `protocol`, `width`, `height` (frame size to send), `fps` (capture rate), `grid` (1000: coordinates are 0-999 of the frame) | session accepted |
+| `action` | `id`, `name` (Qwen computer_use action), `params` {`coordinate`: [x, y] on the 0-999 grid, `text`, `keys`, `pixels`, `time`, `status`} | execute now, then `report` |
+| `say` | `text`, `done` | narration / question for the overlay; streamed (done: final text) |
+| `status` | `state` ("watching" / "thinking" / "acting" / "paused" / "stopped"), `detail` | agent state |
+| `pong` | `t_us` (the ping's), `server_us` | clock sync |
+| `error` | `message` | fatal for the session |
+
+Action ids increase per session; the client executes each id at most once. Coordinates map to pixels as
+`x * width / 1000`, `y * height / 1000` of the captured target.
