@@ -210,6 +210,9 @@ public:
         windowHandle()->setFlag(Qt::WindowTransparentForInput, true);
         setGeometry(QGuiApplication::primaryScreen()->geometry());
         show();
+#ifdef __APPLE__
+        hd::mac::ConfigureOverlay(static_cast<unsigned long long>(winId()));
+#endif
     }
     void SetState(const QString& s) override {
         std::fprintf(stderr, "state: %s\n", s.toUtf8().constData());
@@ -911,6 +914,9 @@ private:
 
     void PushMasks() {  // the client's own UI is blanked from every frame (FR-C-26)
         if (!session_) return;
+#ifdef __APPLE__
+        return;  // ScreenCaptureKit leaves this app's windows out of the frames: nothing to blank
+#endif
         auto m = ov_->Masks();
         for (auto& r : Masks()) m.push_back(r);
         session_->SetMasks(m);
@@ -1002,9 +1008,13 @@ int main(int argc, char** argv) {
     const bool wayland = QGuiApplication::platformName() == "wayland";
     const bool xcb = QGuiApplication::platformName() == "xcb";
     if (overlay == "auto")
+#ifdef __APPLE__
+        overlay = "mac";
+#else
         overlay = LayerShell() ? "layer" : xcb ? "x11" : (wayland && qEnvironmentVariableIsSet("DISPLAY")) ? "helper" : "none";
+#endif
     std::unique_ptr<OverlayIf> ov;
-    if (overlay == "layer" || overlay == "x11") {
+    if (overlay == "layer" || overlay == "x11" || overlay == "mac") {
         auto o = std::make_unique<Overlay>(/*x11=*/overlay == "x11");
         o->Place();
         ov = std::move(o);

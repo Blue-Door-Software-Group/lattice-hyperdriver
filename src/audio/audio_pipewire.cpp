@@ -80,7 +80,7 @@ private:
 
 }  // namespace
 
-std::unique_ptr<AudioSource> MakePipeWireSource(const std::string& target) {
+std::unique_ptr<AudioSource> MakeMicrophone(const std::string& target) {
     return std::make_unique<PipeWireSource>(target);
 }
 

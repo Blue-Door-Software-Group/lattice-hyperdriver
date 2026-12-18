@@ -626,7 +626,7 @@ bool ClientSession::Start(std::string* err) {
 bool ClientSession::StartMic(const std::string& target, std::string* err) {
     std::lock_guard<std::mutex> g(impl_->mic_mu);
     if (impl_->mic || !impl_->ep) return impl_->mic != nullptr;
-    auto m = audio::MakePipeWireSource(target);
+    auto m = audio::MakeMicrophone(target);
     auto* ep = impl_->ep.get();
     if (!m->Start([ep](const int16_t* x, size_t n) { ep->SendAudio(x, n); }, err)) return false;
     impl_->mic = std::move(m);

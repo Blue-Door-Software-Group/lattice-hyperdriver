@@ -75,9 +75,9 @@ if(HD_LINUX)
   target_link_libraries(hd_core PUBLIC PkgConfig::WAYLAND PkgConfig::PIPEWIRE PkgConfig::SYSTEMD)
 endif()
 if(HD_MAC)
-  # pending (src/platform_pending_mac.mm): focus watcher, microphone
   set(HD_MAC_SRCS src/capture/screen_source_mac.mm src/session/environment_mac.mm src/session/setup_check_mac.mm
-                  src/input/input_sink_mac.mm src/input/input_monitor_mac.mm src/platform_pending_mac.mm)
+                  src/input/input_sink_mac.mm src/input/input_monitor_mac.mm src/audio/audio_mac.mm
+                  src/capture/focus_watcher_mac.mm)
   target_sources(hd_core PRIVATE ${HD_MAC_SRCS})
   set_source_files_properties(${HD_MAC_SRCS} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   target_link_libraries(hd_core PUBLIC "-framework Foundation" "-framework AppKit" "-framework ApplicationServices"
@@ -86,7 +86,7 @@ if(HD_MAC)
 endif()
 target_compile_options(hd_core PRIVATE -O3 -Wall)
 
-# the client: on macOS some back ends are still pending (src/platform_pending_mac.mm) and the app runs watch only
+# the client and its tools (macOS back ends: docs/mac-client.md)
 set(HD_CLIENT ON)
 
 add_executable(policy_check tools/policy_check.cpp)
