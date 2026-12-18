@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
+#include <vector>
 
 namespace hd::media {
 
@@ -35,24 +37,31 @@ void FrameEncoder::Scale(const uint8_t* src, int sw, int sh, int stride, bool rg
         }
         map_w_ = sw, map_h_ = sh;
     }
-    for (int y = 0; y < h_; ++y) {
-        uint8_t* o = &rgb_[static_cast<size_t>(y) * w_ * 3];
-        const int ya = y0_[y], yb = y1_[y];
-        for (int x = 0; x < w_; ++x) {
-            const int xa = x0_[x], xb = x1_[x];
-            uint32_t b = 0, g = 0, r = 0;
-            for (int yy = ya; yy < yb; ++yy) {
-                const uint8_t* p = src + static_cast<size_t>(yy) * stride + static_cast<size_t>(xa) * 4;
-                for (int xx = xa; xx < xb; ++xx, p += 4) b += p[0], g += p[1], r += p[2];
+    auto rows = [&](int ya_row, int yb_row) {
+        for (int y = ya_row; y < yb_row; ++y) {
+            uint8_t* o = &rgb_[static_cast<size_t>(y) * w_ * 3];
+            const int ya = y0_[y], yb = y1_[y];
+            for (int x = 0; x < w_; ++x) {
+                const int xa = x0_[x], xb = x1_[x];
+                uint32_t b = 0, g = 0, r = 0;
+                for (int yy = ya; yy < yb; ++yy) {
+                    const uint8_t* p = src + static_cast<size_t>(yy) * stride + static_cast<size_t>(xa) * 4;
+                    for (int xx = xa; xx < xb; ++xx, p += 4) b += p[0], g += p[1], r += p[2];
+                }
+                const uint32_t n = static_cast<uint32_t>((yb - ya) * (xb - xa));
+                if (rgb_order) std::swap(r, b);  // the loop summed channel 0 into b and channel 2 into r
+                o[0] = static_cast<uint8_t>((r + n / 2) / n);
+                o[1] = static_cast<uint8_t>((g + n / 2) / n);
+                o[2] = static_cast<uint8_t>((b + n / 2) / n);
+                o += 3;
             }
-            const uint32_t n = static_cast<uint32_t>((yb - ya) * (xb - xa));
-            if (rgb_order) std::swap(r, b);  // the loop summed channel 0 into b and channel 2 into r
-            o[0] = static_cast<uint8_t>((r + n / 2) / n);
-            o[1] = static_cast<uint8_t>((g + n / 2) / n);
-            o[2] = static_cast<uint8_t>((b + n / 2) / n);
-            o += 3;
         }
-    }
+    };
+    constexpr int kThreads = 4;
+    std::vector<std::thread> ts;
+    for (int t = 1; t < kThreads; ++t) ts.emplace_back(rows, h_ * t / kThreads, h_ * (t + 1) / kThreads);
+    rows(0, h_ / kThreads);
+    for (auto& t : ts) t.join();
 }
 
 bool FrameEncoder::Encode(const uint8_t* src, int sw, int sh, int stride, bool rgb_order, std::vector<uint8_t>* jpeg) {
