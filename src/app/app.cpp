@@ -786,13 +786,9 @@ private:
                 self->PushMasks();  // before the mark is painted, so no frame shows it to the agent
             }, Qt::QueuedConnection);
         };
-        session_->on_action = [self](const std::string&, double fx, double fy, const std::string& status) {
-            if (fx < 0 || status != "executed") return;
-            QMetaObject::invokeMethod(self, [self, fx, fy]() {
-                self->ov_->SetMark(fx, fy, "action");
-                self->PushMasks();
-            }, Qt::QueuedConnection);
-        };
+        // No ring where the agent clicks: the overlay is blanked from the frames, so the ring hid exactly the spot the
+        // agent had to look at to see what its click did (it clicked the menu icon again and again). The pointer
+        // already moves there, which shows the user where it acted.
         session_->on_confirm = [self](uint64_t id, const std::string& what, const std::string& why, bool open) {
             QMetaObject::invokeMethod(self, [self, id, what, why, open]() {
                 if (!open) {
