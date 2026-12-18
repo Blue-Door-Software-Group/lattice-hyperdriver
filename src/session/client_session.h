@@ -28,7 +28,9 @@ struct ClientOptions {
     // push-to-talk key (FR-C-31; EvdevMonitor::KeyCode names, e.g. "rightctrl"; "" = none): the microphone streams
     // while it is held
     std::string ptt_key;
-    double auto_resume_s = 3.0;    // after an override, resume once the user has been idle this long (<= 0: never)
+    // after an override, hand control back once the user has been idle this long (<= 0: only Carry on or a new
+    // instruction hands it back)
+    double auto_resume_s = 2.0;
     std::string client_name = "hyperdriver-client";
     PolicyConfig policy;           // limits, confirm-before-act categories, window deny list (D9)
     double confirm_timeout_s = 60; // an unanswered confirmation is declined after this long
@@ -74,8 +76,12 @@ public:
     bool StartAudioFile(const std::string& path, std::string* err);
     void StopMic();
     [[nodiscard]] bool MicOn() const;
-    // After an override (the user took control): hand control back to the agent ("carry on", FR-C-51).
+    // After an override (the user took control) or a stop: hand control back to the agent ("carry on", FR-C-51).
+    // SendText does this too: a new instruction is the user's say-so. For 1.5 s after control goes back, pointer
+    // motion alone does not take it again (the hand leaving the panel); a click, the wheel or a key still does.
     void Resume();
+    // The pointer is over the client's own panel: pointer input there is using the panel, not taking control.
+    void SetPointerOverUi(bool over);
     [[nodiscard]] bool Suspended() const;
     // Watch only (FR-C-54): the agent sees and talks but every input action is refused.
     void SetWatchOnly(bool on);

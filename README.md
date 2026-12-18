@@ -17,10 +17,11 @@ Status: R2 (client), R3 (voice) and R4 safety rules built; see the open pull req
   `--audio-file F.wav` plays a 16 kHz mono WAV as the microphone for tests).
 - Voice: **push to talk** by default: hold Right Ctrl (Settings → Voice; CLI `--ptt rightctrl`) and speak; the key
   is not counted as taking control. The **Mic** button keeps listening until turned off. Either way the default
-  PipeWire microphone (16 kHz mono) goes to the backend, which transcribes it (sherpa-onnx); what it heard is shown
-  live, and the agent acts when you finish a sentence.
+  PipeWire microphone (16 kHz mono) goes to the backend, which transcribes it (sherpa-onnx); a rough transcript is shown
+  live, and when you finish a sentence the backend's accurate final pass (`--asr-final`) replaces it and the agent
+  acts.
 - Safety (Settings → Safety; CLI flags in `src/app/cli.cpp`):
-  - **Ask me before**: typing, sending (Enter), deleting, keyboard shortcuts, or every action. The panel shows the
+  - **Ask me before**: typing, sending (Enter), deleting, keyboard shortcuts, or every action (default: deleting only). The panel shows the
     action with Allow / Deny. The backend also holds some actions for approval itself, such as card numbers,
     secrets, destructive shell commands and session keys like super+L. A question nobody answers is declined after
     60 s.
@@ -77,9 +78,12 @@ cmake -S . -B build -G Ninja && ninja -C build
 ./build/hyperdriver --connect --text "first instruction"
 ```
 
-`lattice_hyperdriver` prints its certificate fingerprint and token when it starts. Moving the mouse or typing takes
-control back from the agent: in the app it waits for **Carry on** (the CLI resumes after 3 s idle). Pressing Escape
-twice stops it. Answering a confirmation or sending an instruction hands control back.
+`lattice_hyperdriver` prints its certificate fingerprint and token when it starts. Using the mouse or keyboard pauses
+the agent. It carries on by itself once you have left them alone for 2 s (Settings → Safety → Hand control back after;
+0 waits for **Carry on**; CLI `--auto-resume S`). Pressing Escape twice stops it. Carry on, answering a confirmation,
+or a new instruction (typed or spoken) hands control back, also after a stop. Right after control goes back, moving
+the pointer alone does not pause the agent again, so your hand can leave the panel; a click, the wheel or a key still
+does. Using the panel itself never pauses the agent.
 
 ## Protocol
 

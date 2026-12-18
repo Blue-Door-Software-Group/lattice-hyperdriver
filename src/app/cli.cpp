@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
         while (!done && std::getline(std::cin, line)) {
             if (asking && (line == "y" || line == "n")) s.Confirm(asking, line == "y");
             else if (line == "c" || line == "carry on") s.Resume();
-            else if (!line.empty()) s.SendText(line), s.Resume();
+            else if (!line.empty()) s.SendText(line);  // hands control back too
         }
     });
     in.detach();

@@ -67,12 +67,15 @@ struct Settings {
     QString host = "127.0.0.1", pin, token, output;
     int port = 47800;
     // safety (D9): confirm-before-act categories, window deny list, limits
-    QStringList confirm{"send", "delete"}, deny_windows;
+    QStringList confirm{"delete"}, deny_windows;  // Enter is how the agent browses: asking each time is too much
     double max_actions_per_s = 10;
     int max_type_chars = 400;
     // diagnostics recording (FR-C-70) and privacy masks (FR-C-25: "x y w h" in percent of the screen, ";"-separated)
     bool record = true;
     int retention_days = 7;
+    // after the user takes control, hand it back once they have left mouse and keyboard alone this long (0: only Carry
+    // on or a new instruction hands it back)
+    double auto_resume_s = 2.0;
     QString ptt_key = "rightctrl";  // push-to-talk (FR-C-31: the default way to talk); "" = off
     QString masks;
     std::vector<std::array<double, 4>> Masks() const {
@@ -118,6 +121,7 @@ struct Settings {
         max_type_chars = o.value("max_type_chars").toInt(max_type_chars);
         record = o.value("record").toBool(record);
         retention_days = o.value("retention_days").toInt(retention_days);
+        auto_resume_s = o.value("auto_resume_s").toDouble(auto_resume_s);
         masks = o.value("privacy_masks").toString();
         ptt_key = o.value("ptt_key").toString(ptt_key);
     }
@@ -136,6 +140,7 @@ struct Settings {
                                           {"max_type_chars", max_type_chars},
                                           {"record", record},
                                           {"retention_days", retention_days},
+                                          {"auto_resume_s", auto_resume_s},
                                           {"privacy_masks", masks},
                                           {"ptt_key", ptt_key}})
                     .toJson());
@@ -446,6 +451,16 @@ public:
         chars_->setRange(1, 10000);
         chars_->setValue(s->max_type_chars);
         f->addRow("Max characters per typing", chars_);
+        resume_ = new QDoubleSpinBox();
+        resume_->setRange(0, 30);
+        resume_->setSingleStep(0.5);
+        resume_->setDecimals(1);
+        resume_->setSuffix(" s idle");
+        resume_->setSpecialValueText("only on Carry on");
+        resume_->setValue(s->auto_resume_s);
+        resume_->setToolTip("When you use the mouse or keyboard the agent pauses. It carries on by itself once you have "
+                            "left them alone this long.");
+        f->addRow("Hand control back after", resume_);
         f->addRow(new QLabel("<b>Voice</b>"));
         ptt_ = new QComboBox();
         static const std::pair<const char*, const char*> kPtt[] = {{"rightctrl", "Hold Right Ctrl"},
@@ -489,6 +504,7 @@ public:
                 if (!d.trimmed().isEmpty()) s_->deny_windows << d.trimmed();
             s_->max_actions_per_s = rate_->value();
             s_->max_type_chars = chars_->value();
+            s_->auto_resume_s = resume_->value();
             s_->masks = masks_->text().trimmed();
             s_->ptt_key = ptt_->currentData().toString();
             s_->record = record_->isChecked();
@@ -505,7 +521,7 @@ private:
     QSpinBox *port_, *chars_, *keep_;
     QCheckBox* record_;
     QComboBox* ptt_;
-    QDoubleSpinBox* rate_;
+    QDoubleSpinBox *rate_, *resume_;
     std::vector<QCheckBox*> cats_;
 };
 
@@ -592,10 +608,7 @@ public:
         log_->setReadOnly(true);
         log_->setMaximumBlockCount(500);
         v->addWidget(log_, 1);
-        hint_ = new QLabel(settings_.ptt_key.isEmpty()
-                               ? "Moving the mouse or typing takes control back. Escape twice stops the agent."
-                               : "Hold " + PttLabel(settings_.ptt_key) + " to talk. Moving the mouse or typing takes control back. "
-                                 "Escape twice stops the agent.");
+        hint_ = new QLabel(HintText());
         hint_->setWordWrap(true);
         hint_->setStyleSheet("QLabel { color: gray; font-size: 11px; }");
         v->addWidget(hint_);
@@ -603,6 +616,7 @@ public:
         connect(gear, &QPushButton::clicked, this, [this]() {
             SettingsDialog(&settings_, this).exec();
             ReleaseKeyboard();
+            hint_->setText(HintText());
             if (session_) session_->SetPolicy(settings_.Policy()), session_->SetPrivacyMasks(settings_.Masks());
         });
         connect(connect_, &QPushButton::clicked, this, [this]() { session_ ? Disconnect() : Connect(); });
@@ -637,11 +651,7 @@ public:
             Log(on ? "watch only: the agent will not act" : "the agent may act");
         });
         // the agent's keys must never reach this app: tell the session whenever one of our windows has the keyboard
-        connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow* w) {
-            ui_focused_ = w != nullptr;
-            std::fprintf(stderr, "keyboard focus: %s\n", w ? w->title().toUtf8().constData() : "(not ours)");
-            if (session_) session_->SetUiFocused(ui_focused_);
-        });
+        connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow*) { UpdateUiFocus(); });
         poll_.setInterval(200);
         connect(&poll_, &QTimer::timeout, this, [this]() { Poll(); });
         poll_.start();
@@ -724,7 +734,7 @@ private:
         o.pin = settings_.pin.toStdString();
         o.token = settings_.token.toStdString();
         o.output = settings_.output.toStdString();
-        o.auto_resume_s = 0;  // the user hands control back with "Carry on"
+        o.auto_resume_s = settings_.auto_resume_s;
         o.client_name = "hyperdriver-app";
         o.policy = settings_.Policy();
         o.record = settings_.record;
@@ -831,8 +841,7 @@ private:
         if (t.isEmpty()) return;
         if (!session_) Connect();
         if (!session_) return;
-        session_->SendText(t.toStdString());
-        session_->Resume();  // typing the instruction was the user's own input; sending it hands control back
+        session_->SendText(t.toStdString());  // hands control back too: typing it was the user's own input
         Log("you: " + t);
         text_->clear();
         ReleaseKeyboard();
@@ -857,14 +866,27 @@ private:
     }
     void ReleaseKeyboard() { SetKeyboard(false); }
 
+    QString HintText() const {
+        QString t = settings_.ptt_key.isEmpty() ? "" : "Hold " + PttLabel(settings_.ptt_key) + " to talk. ";
+        t += "Using the mouse or keyboard pauses the agent; ";
+        t += settings_.auto_resume_s > 0 ? QString("it carries on when you stop for %1 s").arg(settings_.auto_resume_s)
+                                         : QString("Carry on hands it back");
+        return t + ". Escape twice stops it.";
+    }
+
     bool eventFilter(QObject* o, QEvent* e) override {
         if (o == text_ && e->type() == QEvent::MouseButtonPress) SetKeyboard(true);
         if (o == text_ && e->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(e)->key() == Qt::Key_Escape)
             SetKeyboard(false);
         return QWidget::eventFilter(o, e);
     }
+    void enterEvent(QEnterEvent* e) override {
+        if (session_) session_->SetPointerOverUi(true);
+        QWidget::enterEvent(e);
+    }
     void leaveEvent(QEvent* e) override {
         SetKeyboard(false);
+        if (session_) session_->SetPointerOverUi(false);
         QWidget::leaveEvent(e);
     }
 
@@ -884,7 +906,19 @@ private:
         confirm_box_->hide();
     }
 
+    // Whether one of our windows has the keyboard. Also checked on every poll: on Wayland, when a dialog closes and no
+    // window of ours takes the keyboard, Qt may not report the change, and the agent would stay held.
+    void UpdateUiFocus() {
+        QWindow* w = QGuiApplication::focusWindow();
+        const bool f = w && w->isVisible() && QGuiApplication::applicationState() == Qt::ApplicationActive;
+        if (f == ui_focused_) return;
+        ui_focused_ = f;
+        std::fprintf(stderr, "keyboard focus: %s\n", f ? w->title().toUtf8().constData() : "(not ours)");
+        if (session_) session_->SetUiFocused(ui_focused_);
+    }
+
     void Poll() {
+        UpdateUiFocus();
         if (session_ && !session_->Running()) {
             Log("session ended");
             Disconnect();

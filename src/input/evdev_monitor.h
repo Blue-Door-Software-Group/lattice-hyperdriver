@@ -15,7 +15,11 @@ namespace hd::input {
 class EvdevMonitor {
 public:
     using Clock = std::chrono::steady_clock;
-    std::function<void(Clock::time_point)> on_input;  // any physical key / button / motion / wheel
+    // what the user did: moved the pointer (or touched a touchpad), pressed a pointer button or turned the wheel, or
+    // pressed a key. Releases are not reported: they end something already reported (and a click on the panel's own
+    // Carry on button must not take control back on its release).
+    enum class Kind { kMotion, kPointer, kKey };
+    std::function<void(Clock::time_point, Kind)> on_input;
     std::function<void()> on_kill;                     // Escape, Escape
     // push-to-talk (FR-C-31): this key held = talking; it is not counted as the user taking control
     std::function<void(bool down)> on_ptt;

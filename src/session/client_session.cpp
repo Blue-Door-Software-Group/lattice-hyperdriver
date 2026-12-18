@@ -5,6 +5,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
@@ -37,8 +38,14 @@ struct ClientSession::Impl {
     Clock::time_point t0;
     std::thread cap_th, ctl_th;
     std::atomic<bool> stop{false}, suspended{false}, killed{false}, watch_only{false}, ui_focused{false};
+    std::atomic<bool> pointer_over_ui{false};  // the pointer is on the client's own panel
+    // until then pointer motion alone does not take control (the user's hand is still leaving the panel)
+    std::atomic<Clock::rep> motion_grace_until{0};
+    static constexpr auto kMotionGrace = std::chrono::milliseconds(1500);
     // FR-C-27: the screen changed size; frames and input actions wait until the backend's new welcome
     std::atomic<bool> geometry_wait{false};
+    // the next frame goes out even if unchanged: a new backend session (start, reconnect, new screen size) needs one
+    std::atomic<bool> force_frame{true};
     // FR-C-13: the connection dropped; the endpoint redials, and after it the agent waits for the user's say-so
     std::atomic<bool> reconnect_hold{false};
     std::atomic<double> rtt_ms{-1};
@@ -50,9 +57,67 @@ struct ClientSession::Impl {
     void SendHello() {
         ep->Send(json{{"type", "hello"}, {"protocol", proto::kVersion}, {"token", o.token},
                       {"screen", {{"width", cap->Width()}, {"height", cap->Height()}}}, {"tier", "fast"},
-                      {"client", o.client_name}}
+                      {"client", o.client_name}, {"environment", Environment()}}
                      .dump());
     }
+    // What the agent should know about this computer: system, desktop, default web browser. The model otherwise
+    // guesses (seen: Cmd+Space and "firefox" on a Linux desktop with Chromium).
+    static std::string Environment() {
+        auto read_value = [](const std::string& path, const std::string& key) {
+            std::ifstream f(path);
+            std::string l;
+            while (std::getline(f, l))
+                if (l.rfind(key + "=", 0) == 0) {
+                    std::string v = l.substr(key.size() + 1);
+                    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+                    return v;
+                }
+            return std::string();
+        };
+        std::string os = read_value("/etc/os-release", "PRETTY_NAME");
+        std::string env = "The computer runs " + (os.empty() ? std::string("Linux") : os);
+        const char* desk = std::getenv("XDG_CURRENT_DESKTOP");
+        const char* type = std::getenv("XDG_SESSION_TYPE");
+        if (desk && *desk) {
+            std::string d = desk;
+            d = d.substr(0, d.find(':'));  // "labwc:wlroots" -> "labwc"
+            env += " with the " + d + " desktop";
+            if (type && *type) env += std::string(" (") + type + ")";
+        }
+        env += ". It is Linux: keyboard shortcuts use Ctrl, not Cmd.";
+        // the default browser's name, from its desktop entry
+        std::string id;
+        if (FILE* p = popen("xdg-settings get default-web-browser 2>/dev/null", "r")) {
+            char buf[256] = {};
+            if (std::fgets(buf, sizeof(buf), p)) id = buf;
+            pclose(p);
+        }
+        while (!id.empty() && (id.back() == '\n' || id.back() == ' ')) id.pop_back();
+        if (!id.empty() && id.find('/') == std::string::npos) {
+            const char* home = std::getenv("HOME");
+            std::string name;
+            for (const std::string dir : {std::string(home ? home : "") + "/.local/share/applications",
+                                          std::string("/usr/local/share/applications"),
+                                          std::string("/usr/share/applications")})
+                if (name.empty()) name = read_value(dir + "/" + id, "Name");
+            if (!name.empty()) env += " The web browser is " + name + ".";
+        }
+        return env;
+    }
+    // Control goes back to the agent: Carry on, a new instruction (typed or spoken), an answer to a question, or the
+    // user idle long enough. A stop (Escape twice) ends too, except for the idle case (the caller checks). For a
+    // moment, pointer motion alone does not take control again: it is the user's hand leaving the panel.
+    void HandBack(const std::string& why) {
+        motion_grace_until = (Clock::now() + kMotionGrace).time_since_epoch().count();
+        const bool was_suspended = suspended.exchange(false);
+        const bool was_killed = killed.exchange(false);
+        if (ep && !ui_focused) ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
+        if (!was_suspended && !was_killed) return;
+        rec.Event(Us(), "override", {{"state", "end"}, {"why", why}});
+        Log(why + ": the agent has control again");
+        Status("watching");
+    }
+
     void OnLost() {
         {
             std::lock_guard<std::mutex> g(exec_mu);
@@ -70,6 +135,7 @@ struct ClientSession::Impl {
         Status("disconnected");
     }
     void OnReconnected() {
+        force_frame = true;
         SendHello();
         ep->Send(json{{"type", "user"}, {"state", "override_start"}}.dump());  // the backend waits with us
         rec.Event(Us(), "reconnected", json::object());
@@ -110,7 +176,7 @@ struct ClientSession::Impl {
         const auto interval = std::chrono::duration<double>(1.0 / fps);
         Clock::time_point last_send = Clock::now() - std::chrono::seconds(1);
         uint64_t id = 0;
-        std::vector<uint8_t> jpeg;
+        std::vector<uint8_t> jpeg, last_jpeg;
         int geo_seen = cap->GeometryGeneration();
         while (!stop) {
             if (const int nw = new_w.exchange(0); nw > 0) {  // a welcome: after a screen change or a reconnect
@@ -121,6 +187,7 @@ struct ClientSession::Impl {
                     enc = std::make_unique<media::FrameEncoder>(W, H);
                 }
                 if (geometry_wait.exchange(false)) {
+                    force_frame = true;
                     Log("backend acknowledged the new screen: frames " + std::to_string(W) + "x" + std::to_string(H));
                     if (!suspended) Status("watching");
                 }
@@ -162,6 +229,11 @@ struct ClientSession::Impl {
                 Log("JPEG encode failed");
                 continue;
             }
+            // only frames that differ from the last one sent: the compositor also reports changes in our own
+            // overlay and panel, which the masks blank. Sending none tells the backend the agent's actions changed
+            // nothing ("the screen did not change"), and saves the upload.
+            if (!force_frame.exchange(false) && jpeg == last_jpeg) continue;
+            last_jpeg = jpeg;
             proto::FrameHeader fh;
             fh.frame_id = ++id;
             fh.t_capture_us = std::chrono::duration_cast<std::chrono::microseconds>(at - t0).count();
@@ -379,10 +451,8 @@ struct ClientSession::Impl {
         if (killed) {
             CloseConfirm(false, "stopped by the user");
         } else if (a && a->first == open->id) {
-            if (suspended) {  // answering (moving the mouse to Allow / Deny) is not taking control: hand it back
-                suspended = false;
-                if (!ui_focused) ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
-            }
+            // answering (moving the mouse to Allow / Deny) is not taking control: hand it back
+            if (suspended) HandBack("answered");
             CloseConfirm(a->second, a->second ? "" : "the user declined");
         } else if (Clock::now() - open->at > std::chrono::duration<double>(o.confirm_timeout_s)) {
             CloseConfirm(false, "no answer from the user");
@@ -430,6 +500,11 @@ struct ClientSession::Impl {
                         rec.Event(Us(), "say", {{"text", j.value("text", "")}, {"point", has_pt ? pt : json()}});
                 } else if (t == "transcript") {
                     if (self->on_transcript) self->on_transcript(j.value("text", ""), j.value("final", false));
+                    // a spoken instruction, like a typed one, hands control back (the backend kept the words)
+                    if (j.value("final", false) && !j.value("text", std::string()).empty()) {
+                        reconnect_hold = false;  // a new instruction is the say-so after a reconnect too
+                        HandBack("you spoke");
+                    }
                     if (j.value("final", false)) rec.Event(Us(), "heard", {{"text", j.value("text", "")}});
                 } else if (t == "status") {
                     const std::string st = j.value("state", "");
@@ -464,12 +539,8 @@ struct ClientSession::Impl {
             PumpConfirm();
             // auto resume after an override once the user has been idle
             if (suspended && !killed && !ui_focused && !reconnect_hold && o.auto_resume_s > 0 &&
-                Clock::now() - mon.LastInput() > std::chrono::duration<double>(o.auto_resume_s)) {
-                suspended = false;
-                ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
-                Log("user idle: agent resumes");
-                Status("watching");
-            }
+                Clock::now() - mon.LastInput() > std::chrono::duration<double>(o.auto_resume_s))
+                HandBack("you were idle");
         }
     }
 };
@@ -496,8 +567,12 @@ bool ClientSession::Start(std::string* err) {
         I.Log("screen capture: " + std::string(used == "portal" ? "desktop portal (ScreenCast)" : "compositor (ext-image-copy-capture)"));
     }
     if (!I.sink.Open(err)) return false;
-    I.mon.on_input = [&I](Clock::time_point) {
+    I.mon.on_input = [&I](Clock::time_point now, input::EvdevMonitor::Kind k) {
+        using K = input::EvdevMonitor::Kind;
         if (I.suspended || I.killed) return;
+        if (k != K::kKey && I.pointer_over_ui) return;  // the user is using the panel, not the desktop
+        if (k == K::kKey && I.ui_focused) return;        // typing into the panel (which already holds the agent)
+        if (k == K::kMotion && now.time_since_epoch().count() < I.motion_grace_until) return;
         std::lock_guard<std::mutex> g(I.exec_mu);  // after any action in progress
         I.suspended = true;
         I.sink.ReleaseAll();
@@ -643,12 +718,13 @@ void ClientSession::Resume() {
                            .dump());
         }
     }
-    if (!I.suspended || I.killed) return;
-    I.suspended = false;
-    if (I.ep && !I.ui_focused) I.ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
-    I.rec.Event(I.Us(), "override", {{"state", "end"}});
-    I.Log("the agent has control again");
-    I.Status("watching");
+    I.HandBack("Carry on");
+}
+
+void ClientSession::SetPointerOverUi(bool over) {
+    Impl& I = *impl_;
+    if (I.pointer_over_ui.exchange(over) && !over)  // leaving the panel: the hand is still moving
+        I.motion_grace_until = (Clock::now() + Impl::kMotionGrace).time_since_epoch().count();
 }
 
 bool ClientSession::Suspended() const { return impl_->suspended.load(); }
@@ -676,6 +752,9 @@ void ClientSession::SetUiFocused(bool f) {
     // the user is in the client's own UI: the agent pauses as for an override (unless one is already going on)
     if (I.suspended) return;
     I.ep->Send(json{{"type", "user"}, {"state", f ? "override_start" : "override_end"}}.dump());
+    // say so: otherwise the panel reads "watching" while the agent is held
+    I.Log(f ? "the agent waits while a Hyperdriver window has the keyboard" : "the agent has control again");
+    I.Status(f ? "paused" : "watching");
 }
 
 double ClientSession::RttMs() const { return impl_->rtt_ms.load(); }
@@ -699,6 +778,7 @@ void ClientSession::SendText(const std::string& text) {
     impl_->reconnect_hold = false;  // a new instruction is the say-so (and replaces the old task)
     impl_->rec.Event(impl_->Us(), "user_text", {{"text", text}});
     if (impl_->ep) impl_->ep->Send(json{{"type", "text"}, {"text", text}}.dump());
+    impl_->HandBack("new instruction");  // giving the agent a task hands it control (also after a stop)
 }
 
 void ClientSession::Stop() {

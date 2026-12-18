@@ -49,7 +49,7 @@ Client to backend:
 
 | type | fields | meaning |
 |---|---|---|
-| `hello` | `protocol` (1), `token`, `screen` {`width`, `height`}, `tier` ("fast" / "standard"), `client` (name/version) | first message |
+| `hello` | `protocol` (1), `token`, `screen` {`width`, `height`}, `tier` ("fast" / "standard"), `client` (name/version), optional `environment` (a sentence or two on the computer: system, desktop, default browser; added to the instructions, at most 600 bytes) | first message |
 | `text` | `text`, `t_us` | typed (or recognised) user words |
 | `report` | `id`, `status` ("executed" / "dropped" / "refused" / "held"), `t_us`, `reason` | what happened to an action or a pending action; "held" is interim: the client is asking the user first (its own confirm-before-act categories) and sends the final report later |
 | `geometry` | `screen` {`width`, `height`} | the captured screen changed size mid-session (FR-C-27); the client sends no frames and runs no input actions until the backend's next `welcome` |
