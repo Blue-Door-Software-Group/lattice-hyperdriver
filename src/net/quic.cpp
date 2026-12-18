@@ -78,6 +78,7 @@ int PinCheck(X509_STORE_CTX* ctx, void* arg) {
 struct InStream {
     SSL* s = nullptr;
     std::vector<uint8_t> buf;
+    int kind = 0;  // 0 unknown, 1 frame, 2 audio
 };
 
 struct OutStream {
@@ -172,6 +173,11 @@ struct Endpoint::Impl {
     std::deque<std::vector<uint8_t>> out_frames;
     std::vector<uint8_t> newest_frame;
     bool have_frame = false;
+    std::vector<int16_t> audio_in;  // server: received samples not yet taken
+    bool audio_ended = false;
+    std::vector<uint8_t> audio_out;  // client: bytes queued for the audio stream
+    bool audio_open = false, audio_end_req = false;
+    OutStream audio_stream;
     std::string last_error;
 
     std::string ctl_in;
@@ -192,6 +198,8 @@ struct Endpoint::Impl {
     void DropConn() {
         for (auto& s : ins) SSL_free(s.s);
         for (auto& s : outs) SSL_free(s.s);
+        if (audio_stream.s) SSL_free(audio_stream.s);
+        audio_stream = OutStream{};
         ins.clear();
         outs.clear();
         if (control) SSL_free(control);
@@ -260,6 +268,39 @@ struct Endpoint::Impl {
                 fin = e == SSL_ERROR_ZERO_RETURN || (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_NONE);
                 break;
             }
+            if (is.kind == 0 && is.buf.size() >= 4) {
+                uint32_t magic;
+                std::memcpy(&magic, is.buf.data(), 4);
+                is.kind = magic == proto::AudioHeader::kMagic ? 2 : 1;
+                if (is.kind == 2) {
+                    proto::AudioHeader ah;
+                    if (is.buf.size() < proto::AudioHeader::kSize) is.kind = 0;  // wait for the whole header
+                    else if (!proto::Unpack(is.buf.data(), is.buf.size(), &ah)) is.kind = 3;  // unsupported: drop
+                    else is.buf.erase(is.buf.begin(), is.buf.begin() + proto::AudioHeader::kSize);
+                }
+            }
+            if (is.kind == 2 && is.buf.size() >= 2) {  // audio: hand over whole samples as they arrive
+                const size_t n = is.buf.size() / 2;
+                {
+                    std::lock_guard<std::mutex> g(mu);
+                    const size_t at = audio_in.size();
+                    audio_in.resize(at + n);
+                    std::memcpy(audio_in.data() + at, is.buf.data(), n * 2);
+                    cv.notify_all();
+                }
+                is.buf.erase(is.buf.begin(), is.buf.begin() + static_cast<long>(n * 2));
+            }
+            if (is.kind >= 2 && fin) {
+                std::lock_guard<std::mutex> g(mu);
+                if (is.kind == 2) audio_ended = true;
+                cv.notify_all();
+            }
+            if (fin && is.kind >= 2) {
+                SSL_free(is.s);
+                ins.erase(ins.begin() + static_cast<long>(i));
+                moved = true;
+                continue;
+            }
             if (fin) {
                 if (SSL_get_error(is.s, 0) == SSL_ERROR_ZERO_RETURN || !is.buf.empty()) {
                     std::lock_guard<std::mutex> g(mu);
@@ -298,6 +339,45 @@ struct Endpoint::Impl {
             if (ctl_out_sent == ctl_out.size()) {
                 ctl_out.clear();
                 ctl_out_sent = 0;
+            }
+        }
+        {  // the microphone's stream
+            std::vector<uint8_t> more;
+            bool end = false;
+            {
+                std::lock_guard<std::mutex> g(mu);
+                more.swap(audio_out);
+                end = audio_end_req;
+                audio_end_req = false;
+            }
+            if (!more.empty() && !audio_stream.s) {
+                audio_stream.s = SSL_new_stream(conn, SSL_STREAM_FLAG_UNI);
+                proto::AudioHeader ah;
+                audio_stream.bytes.resize(proto::AudioHeader::kSize);
+                proto::Pack(ah, audio_stream.bytes.data());
+                audio_stream.sent = 0;
+            }
+            if (audio_stream.s) {
+                audio_stream.bytes.insert(audio_stream.bytes.end(), more.begin(), more.end());
+                size_t w = 0;
+                if (audio_stream.sent < audio_stream.bytes.size() &&
+                    SSL_write_ex(audio_stream.s, audio_stream.bytes.data() + audio_stream.sent,
+                                 audio_stream.bytes.size() - audio_stream.sent, &w) == 1) {
+                    audio_stream.sent += w;
+                    moved = true;
+                }
+                if (audio_stream.sent == audio_stream.bytes.size()) {
+                    audio_stream.bytes.clear();
+                    audio_stream.sent = 0;
+                    if (end) {
+                        SSL_stream_conclude(audio_stream.s, 0);
+                        SSL_free(audio_stream.s);
+                        audio_stream.s = nullptr;
+                    }
+                } else if (end) {
+                    std::lock_guard<std::mutex> g(mu);
+                    audio_end_req = true;  // finish sending first
+                }
             }
         }
         for (size_t i = 0; i < outs.size();) {
@@ -532,8 +612,37 @@ bool Endpoint::TakeFrame(std::vector<uint8_t>* bytes) {
 
 void Endpoint::Wait(int timeout_ms) {
     std::unique_lock<std::mutex> g(impl_->mu);
-    impl_->cv.wait_for(g, std::chrono::milliseconds(timeout_ms),
-                       [&]() { return !impl_->in_lines.empty() || impl_->have_frame || !connected_.load(); });
+    impl_->cv.wait_for(g, std::chrono::milliseconds(timeout_ms), [&]() {
+        return !impl_->in_lines.empty() || impl_->have_frame || !impl_->audio_in.empty() || impl_->audio_ended ||
+               !connected_.load();
+    });
+}
+
+void Endpoint::SendAudio(const int16_t* samples, size_t n) {
+    {
+        std::lock_guard<std::mutex> g(impl_->mu);
+        const auto* b = reinterpret_cast<const uint8_t*>(samples);
+        impl_->audio_out.insert(impl_->audio_out.end(), b, b + n * 2);
+    }
+    impl_->Wake();
+}
+
+void Endpoint::EndAudio() {
+    {
+        std::lock_guard<std::mutex> g(impl_->mu);
+        impl_->audio_end_req = true;
+    }
+    impl_->Wake();
+}
+
+bool Endpoint::TakeAudio(std::vector<int16_t>* samples, bool* ended) {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    *ended = impl_->audio_ended;
+    impl_->audio_ended = false;
+    if (impl_->audio_in.empty() && !*ended) return false;
+    samples->swap(impl_->audio_in);
+    impl_->audio_in.clear();
+    return true;
 }
 
 void Endpoint::CloseConnection() {

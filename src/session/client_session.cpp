@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 #include <vector>
 
+#include "audio/audio_source.h"
 #include "capture/wayland_capture.h"
 #include "input/evdev_monitor.h"
 #include "input/uinput_sink.h"
@@ -31,7 +32,8 @@ struct ClientSession::Impl {
     Clock::time_point t0;
     std::thread cap_th, ctl_th;
     std::atomic<bool> stop{false}, suspended{false}, killed{false}, watch_only{false};
-    std::mutex mask_mu;
+    std::mutex mask_mu, mic_mu;
+    std::unique_ptr<audio::AudioSource> mic;
     std::vector<std::array<double, 4>> masks;
     std::mutex exec_mu;  // one action at a time; override waits for it
 
@@ -199,6 +201,8 @@ struct ClientSession::Impl {
                     ep->Send(r.dump());
                 } else if (t == "say") {
                     if (self->on_say) self->on_say(j.value("text", ""), j.value("done", false));
+                } else if (t == "transcript") {
+                    if (self->on_transcript) self->on_transcript(j.value("text", ""), j.value("final", false));
                 } else if (t == "status") {
                     Status(j.value("state", ""));
                 } else if (t == "error") {
@@ -281,6 +285,45 @@ bool ClientSession::Start(std::string* err) {
     return true;
 }
 
+bool ClientSession::StartMic(const std::string& target, std::string* err) {
+    std::lock_guard<std::mutex> g(impl_->mic_mu);
+    if (impl_->mic || !impl_->ep) return impl_->mic != nullptr;
+    auto m = audio::MakePipeWireSource(target);
+    auto* ep = impl_->ep.get();
+    if (!m->Start([ep](const int16_t* x, size_t n) { ep->SendAudio(x, n); }, err)) return false;
+    impl_->mic = std::move(m);
+    impl_->Log("microphone on");
+    return true;
+}
+
+bool ClientSession::StartAudioFile(const std::string& path, std::string* err) {
+    std::lock_guard<std::mutex> g(impl_->mic_mu);
+    if (impl_->mic || !impl_->ep) return false;
+    auto* ep = impl_->ep.get();
+    auto m = audio::MakeWavSource(path, [ep]() { ep->EndAudio(); });
+    if (!m->Start([ep](const int16_t* x, size_t n) { ep->SendAudio(x, n); }, err)) return false;
+    impl_->mic = std::move(m);
+    impl_->Log("playing " + path + " as the microphone");
+    return true;
+}
+
+void ClientSession::StopMic() {
+    std::unique_ptr<audio::AudioSource> m;
+    {
+        std::lock_guard<std::mutex> g(impl_->mic_mu);
+        m = std::move(impl_->mic);
+    }
+    if (!m) return;
+    m->Stop();
+    if (impl_->ep) impl_->ep->EndAudio();
+    impl_->Log("microphone off");
+}
+
+bool ClientSession::MicOn() const {
+    std::lock_guard<std::mutex> g(impl_->mic_mu);
+    return impl_->mic != nullptr;
+}
+
 void ClientSession::Resume() {
     Impl& I = *impl_;
     if (!I.suspended || I.killed) return;
@@ -306,6 +349,7 @@ void ClientSession::SendText(const std::string& text) {
 void ClientSession::Stop() {
     Impl& I = *impl_;
     if (!running_.exchange(false)) return;
+    StopMic();
     if (I.ep) I.ep->Send(json{{"type", "bye"}}.dump());
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     I.stop = true;

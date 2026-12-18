@@ -236,11 +236,19 @@ public:
         carry_->setEnabled(false);
         auto* stop = new QPushButton("Stop");
         watch_ = new QCheckBox("Watch only");
+        mic_ = new QPushButton("Mic");
+        mic_->setCheckable(true);
+        mic_->setToolTip("Speak to the agent (speech is transcribed by the backend)");
+        ctl->addWidget(mic_);
         ctl->addWidget(carry_);
         ctl->addWidget(stop);
         ctl->addWidget(watch_);
         ctl->addStretch(1);
         v->addLayout(ctl);
+        heard_ = new QLabel();
+        heard_->setWordWrap(true);
+        heard_->setStyleSheet("QLabel { color: #555; font-style: italic; }");
+        v->addWidget(heard_);
         say_ = new QLabel();
         say_->setWordWrap(true);
         say_->setMinimumHeight(40);
@@ -265,6 +273,19 @@ public:
         connect(stop, &QPushButton::clicked, this, [this]() {
             Log("stopped from the panel");
             Disconnect();
+        });
+        connect(mic_, &QPushButton::toggled, this, [this](bool on) {
+            if (!session_) {
+                mic_->setChecked(false);
+                return;
+            }
+            std::string err;
+            if (on && !session_->StartMic("", &err)) {
+                Log("microphone: " + QString::fromStdString(err));
+                mic_->setChecked(false);
+            } else if (!on) {
+                session_->StopMic();
+            }
         });
         connect(watch_, &QCheckBox::toggled, this, [this](bool on) {
             if (session_) session_->SetWatchOnly(on);
@@ -343,6 +364,12 @@ private:
         session_->on_status = [self](const std::string& s) {
             QMetaObject::invokeMethod(self, [self, s]() { self->SetState(QString::fromStdString(s)); }, Qt::QueuedConnection);
         };
+        session_->on_transcript = [self](const std::string& t, bool final) {
+            QMetaObject::invokeMethod(self, [self, t, final]() {
+                self->heard_->setText((final ? "Heard: " : "Hearing: ") + QString::fromStdString(t));
+                if (final) self->Log("you said: " + QString::fromStdString(t));
+            }, Qt::QueuedConnection);
+        };
         session_->on_say = [self](const std::string& t, bool done) {
             QMetaObject::invokeMethod(self, [self, t, done]() {
                 self->say_->setText(QString::fromStdString(t));
@@ -367,6 +394,8 @@ private:
         if (!session_) return;
         session_->Stop();
         session_.reset();
+        mic_->setChecked(false);
+        heard_->clear();
         connect_->setText("Connect");
         SetState("disconnected");
     }
@@ -396,8 +425,8 @@ private:
     Overlay* ov_;
     Settings settings_;
     std::unique_ptr<hd::ClientSession> session_;
-    QLabel *state_, *say_, *hint_;
-    QPushButton *connect_, *carry_;
+    QLabel *state_, *say_, *hint_, *heard_;
+    QPushButton *connect_, *carry_, *mic_;
     QCheckBox* watch_;
     QLineEdit* text_;
     QPlainTextEdit* log_;

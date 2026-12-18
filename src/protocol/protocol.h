@@ -80,4 +80,34 @@ inline bool Unpack(const uint8_t* in, size_t n, FrameHeader* h) {
     return h->version == kVersion;
 }
 
+// Audio: one client-initiated unidirectional stream per capture session (mic on .. mic off): a 16-byte header, then
+// raw PCM until the stream ends.
+struct AudioHeader {
+    static constexpr uint32_t kMagic = 0x55414448;  // "HDAU"
+    static constexpr size_t kSize = 16;
+    static constexpr uint16_t kS16Mono = 1;
+    uint16_t version = kVersion;
+    uint16_t format = kS16Mono;
+    uint32_t sample_rate = 16000;
+};
+
+inline void Pack(const AudioHeader& h, uint8_t out[AudioHeader::kSize]) {
+    uint8_t* p = out;
+    detail::Put<uint32_t>(p, AudioHeader::kMagic);
+    detail::Put<uint16_t>(p, h.version);
+    detail::Put<uint16_t>(p, h.format);
+    detail::Put<uint32_t>(p, h.sample_rate);
+    detail::Put<uint32_t>(p, 0);
+}
+
+inline bool Unpack(const uint8_t* in, size_t n, AudioHeader* h) {
+    if (n < AudioHeader::kSize) return false;
+    const uint8_t* p = in;
+    if (detail::Get<uint32_t>(p) != AudioHeader::kMagic) return false;
+    h->version = detail::Get<uint16_t>(p);
+    h->format = detail::Get<uint16_t>(p);
+    h->sample_rate = detail::Get<uint32_t>(p);
+    return h->version == kVersion && h->format == AudioHeader::kS16Mono;
+}
+
 }  // namespace hd::proto
