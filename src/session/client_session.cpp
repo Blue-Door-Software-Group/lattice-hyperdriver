@@ -310,8 +310,17 @@ struct ClientSession::Impl {
     }
 
     void ControlLoop() {
+        Clock::time_point last_ping = Clock::now();
         while (!stop) {
             ep->Wait(20);
+            // heartbeat (and clock sync): the backend lets a new connection replace this one only after it has been
+            // silent for a few seconds, so a live session is never taken over and a crashed one is replaced quickly
+            if (Clock::now() - last_ping > std::chrono::seconds(1)) {
+                last_ping = Clock::now();
+                ep->Send(json{{"type", "ping"},
+                              {"t_us", std::chrono::duration_cast<std::chrono::microseconds>(last_ping - t0).count()}}
+                             .dump());
+            }
             if (!ep->Connected()) {
                 Log("connection lost");
                 stop = true;
@@ -330,6 +339,8 @@ struct ClientSession::Impl {
                     if (self->on_transcript) self->on_transcript(j.value("text", ""), j.value("final", false));
                 } else if (t == "status") {
                     Status(j.value("state", ""));
+                } else if (t == "pong") {
+                    // heartbeat reply
                 } else if (t == "error") {
                     Log("server error: " + j.value("message", std::string()));
                 }
