@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -179,6 +180,10 @@ struct Endpoint::Impl {
     bool audio_open = false, audio_end_req = false;
     OutStream audio_stream;
     std::string last_error;
+    // server: when the current connection last delivered anything; a new connection replaces one that has been
+    // silent this long (a client that died without closing), and is turned away otherwise
+    std::chrono::steady_clock::time_point last_rx = std::chrono::steady_clock::now();
+    static constexpr auto kSilentTakeover = std::chrono::seconds(3);
 
     std::string ctl_in;
     std::vector<uint8_t> ctl_out;
@@ -242,6 +247,7 @@ struct Endpoint::Impl {
             while (SSL_read_ex(control, buf, sizeof(buf), &got) == 1 && got > 0) {
                 moved = true;
                 ctl_in.append(buf, got);
+                last_rx = std::chrono::steady_clock::now();
             }
             size_t nl;
             while ((nl = ctl_in.find('\n')) != std::string::npos) {
@@ -262,6 +268,7 @@ struct Endpoint::Impl {
                 if (SSL_read_ex(is.s, buf, sizeof(buf), &got) == 1) {
                     is.buf.insert(is.buf.end(), buf, buf + got);
                     moved = true;
+                    last_rx = std::chrono::steady_clock::now();
                     continue;
                 }
                 const int e = SSL_get_error(is.s, 0);
@@ -397,10 +404,20 @@ struct Endpoint::Impl {
 
     void Loop() {
         while (!stop) {
-            if (server && !conn) {
+            if (server) {
                 SSL_handle_events(listener);
                 SSL* c = SSL_accept_connection(listener, SSL_ACCEPT_CONNECTION_NO_BLOCK);
+                if (c && conn) {
+                    if (std::chrono::steady_clock::now() - last_rx > kSilentTakeover) {
+                        DropConn();  // the old client is gone without closing: the new one takes over
+                    } else {
+                        SSL_shutdown(c);  // one session at a time, and the current one is alive
+                        SSL_free(c);
+                        c = nullptr;
+                    }
+                }
                 if (c) {
+                    last_rx = std::chrono::steady_clock::now();
                     conn = c;
                     SSL_set_blocking_mode(conn, 0);
                     SSL_set_incoming_stream_policy(conn, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0);
