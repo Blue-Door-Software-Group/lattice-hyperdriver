@@ -40,12 +40,14 @@ Status: R2 (client), R3 (voice) and R4 safety rules built; see the open pull req
 
 ```bash
 sudo apt install build-essential cmake ninja-build pkg-config libwayland-dev wayland-protocols \
-  libturbojpeg0-dev libssl-dev nlohmann-json3-dev libpipewire-0.3-dev qt6-base-dev qt6-wayland layer-shell-qt liblayershellqtinterface-dev
+  libturbojpeg0-dev libssl-dev nlohmann-json3-dev libpipewire-0.3-dev libsystemd-dev qt6-base-dev qt6-wayland layer-shell-qt liblayershellqtinterface-dev
 ```
 
 - OpenSSL 3.5 or newer (native QUIC).
-- A compositor offering ext-image-copy-capture-v1 (wlroots 0.19+: labwc, sway). GNOME support (portal + PipeWire) is
-  planned.
+- Screen capture: the compositor's ext-image-copy-capture-v1 (wlroots 0.19+: labwc, sway), or else the desktop portal
+  (xdg-desktop-portal ScreenCast + PipeWire: GNOME, KDE; `--capture portal` to force it). With the portal, the desktop
+  asks which screen to share the first time, and the client keeps the portal's restore token in
+  `~/.local/state/lattice-hyperdriver/` so it does not ask again. Needs `libsystemd-dev` (sd-bus) to build.
 - Input injection: `/dev/uinput` writable by your user:
   ```bash
   echo 'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-hyperdriver-uinput.rules

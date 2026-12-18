@@ -8,25 +8,28 @@
 #include <memory>
 #include <string>
 
+#include "capture/screen_source.h"
+
 namespace hd::capture {
 
-class WaylandCapture {
+class WaylandCapture : public ScreenSource {
 public:
     WaylandCapture();
-    ~WaylandCapture();
+    ~WaylandCapture() override;
     // Connect to $WAYLAND_DISPLAY and capture output `output_name` ("" = the first one), cursor painted in.
-    bool Open(const std::string& output_name, std::string* err);
-    [[nodiscard]] int Width() const;
-    [[nodiscard]] int Height() const;
-    [[nodiscard]] const std::string& OutputName() const;
+    bool Open(const std::string& output_name, std::string* err) override;
+    [[nodiscard]] int Width() const override;
+    [[nodiscard]] int Height() const override;
+    [[nodiscard]] const std::string& OutputName() const override;
     // memory order of a pixel: false B, G, R, X (XRGB8888 / ARGB8888); true R, G, B, X (XBGR8888 / ABGR8888)
-    [[nodiscard]] bool RgbOrder() const;
+    [[nodiscard]] bool RgbOrder() const override;
     // +1 every time the output changes size (resolution, scale) mid-session; Width / Height then report the new size
     // (FR-C-27). A Next() that fails because of the change returns false with an empty *err.
-    [[nodiscard]] int GeometryGeneration() const;
+    [[nodiscard]] int GeometryGeneration() const override;
     // Wait (up to timeout_ms) for the next changed frame. On success *px points at Height() rows of `*stride` bytes,
     // valid until the next call.
-    bool Next(const uint8_t** px, int* stride, int timeout_ms, std::string* err);
+    bool Next(const uint8_t** px, int* stride, int timeout_ms, std::string* err) override;
+    [[nodiscard]] const char* Kind() const override { return "wlr"; }
 
     struct Impl;
 

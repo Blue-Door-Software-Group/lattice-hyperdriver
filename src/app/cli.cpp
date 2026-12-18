@@ -2,7 +2,7 @@
 // instructions; actions, narration and state go to stdout.
 //
 //   hyperdriver-cli --server HOST [--port 47800] --pin SHA256HEX --token TOKEN [--output HDMI-A-2]
-//                   [--text "first instruction"] [--seconds N] [--auto-resume 3]
+//                   [--text "first instruction"] [--seconds N] [--auto-resume 3] [--capture auto|wlr|portal]
 //                   [--confirm type,send,delete,shortcut,all] [--deny-window SUBSTRING]... [--max-actions-per-s 10]
 //                   [--max-type-chars 400] [--max-drag 1.0] [--answer ask|approve|deny] [--answer-delay 1]
 //                   [--no-record] [--record-dir DIR] [--retention-days 7] [--mask X,Y,W,H]...
@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
         else if (a == "--pin") o.pin = next();
         else if (a == "--token") o.token = next();
         else if (a == "--output") o.output = next();
+        else if (a == "--capture") o.capture = next();
         else if (a == "--text") first = next();
         else if (a == "--seconds") seconds = std::stod(next());
         else if (a == "--auto-resume") o.auto_resume_s = std::stod(next());

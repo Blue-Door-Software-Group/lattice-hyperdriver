@@ -4,13 +4,14 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
 
 #include "audio/audio_source.h"
 #include "capture/focus_watcher.h"
-#include "capture/wayland_capture.h"
+#include "capture/screen_source.h"
 #include "input/evdev_monitor.h"
 #include "input/uinput_sink.h"
 #include "media/frame_encoder.h"
@@ -27,7 +28,7 @@ struct ClientSession::Impl {
     ClientSession* self;
     ClientOptions o;
     std::unique_ptr<net::Endpoint> ep;
-    capture::WaylandCapture cap;
+    std::unique_ptr<capture::ScreenSource> cap;
     input::UinputSink sink;
     input::EvdevMonitor mon;
     std::unique_ptr<media::FrameEncoder> enc;
@@ -45,7 +46,7 @@ struct ClientSession::Impl {
     std::string last_text;  // the user's last instruction, offered again after a reconnect
     void SendHello() {
         ep->Send(json{{"type", "hello"}, {"protocol", proto::kVersion}, {"token", o.token},
-                      {"screen", {{"width", cap.Width()}, {"height", cap.Height()}}}, {"tier", "fast"},
+                      {"screen", {{"width", cap->Width()}, {"height", cap->Height()}}}, {"tier", "fast"},
                       {"client", o.client_name}}
                      .dump());
     }
@@ -107,7 +108,7 @@ struct ClientSession::Impl {
         Clock::time_point last_send = Clock::now() - std::chrono::seconds(1);
         uint64_t id = 0;
         std::vector<uint8_t> jpeg;
-        int geo_seen = cap.GeometryGeneration();
+        int geo_seen = cap->GeometryGeneration();
         while (!stop) {
             if (const int nw = new_w.exchange(0); nw > 0) {  // a welcome: after a screen change or a reconnect
                 const int nh = new_h.load();
@@ -127,13 +128,13 @@ struct ClientSession::Impl {
             // at most fps frames per second: wait out the interval, then take the newest changed frame
             const auto due = last_send + std::chrono::duration_cast<Clock::duration>(interval);
             if (Clock::now() < due) std::this_thread::sleep_until(due);
-            const bool got = cap.Next(&px, &stride, 100, &err);
-            if (cap.GeometryGeneration() != geo_seen) {  // the screen changed size (FR-C-27)
-                geo_seen = cap.GeometryGeneration();
+            const bool got = cap->Next(&px, &stride, 100, &err);
+            if (cap->GeometryGeneration() != geo_seen) {  // the screen changed size (FR-C-27)
+                geo_seen = cap->GeometryGeneration();
                 geometry_wait = true;
-                ep->Send(json{{"type", "geometry"}, {"screen", {{"width", cap.Width()}, {"height", cap.Height()}}}}.dump());
-                rec.Event(Us(), "geometry", {{"width", cap.Width()}, {"height", cap.Height()}});
-                Log("screen changed to " + std::to_string(cap.Width()) + "x" + std::to_string(cap.Height()) +
+                ep->Send(json{{"type", "geometry"}, {"screen", {{"width", cap->Width()}, {"height", cap->Height()}}}}.dump());
+                rec.Event(Us(), "geometry", {{"width", cap->Width()}, {"height", cap->Height()}});
+                Log("screen changed to " + std::to_string(cap->Width()) + "x" + std::to_string(cap->Height()) +
                     ": actions wait for the backend");
                 Status("paused");
             }
@@ -154,7 +155,7 @@ struct ClientSession::Impl {
                 m.insert(m.end(), privacy.begin(), privacy.end());
             }
             enc->SetMasks(m);
-            if (!enc->Encode(px, cap.Width(), cap.Height(), stride, cap.RgbOrder(), &jpeg)) {
+            if (!enc->Encode(px, cap->Width(), cap->Height(), stride, cap->RgbOrder(), &jpeg)) {
                 Log("JPEG encode failed");
                 continue;
             }
@@ -461,7 +462,18 @@ ClientSession::~ClientSession() { Stop(); }
 
 bool ClientSession::Start(std::string* err) {
     Impl& I = *impl_;
-    if (!I.cap.Open(I.o.output, err)) return false;
+    {
+        const char* st = std::getenv("XDG_STATE_HOME");
+        const char* home = std::getenv("HOME");
+        const std::string dir = (st && *st ? std::string(st) : std::string(home ? home : ".") + "/.local/state") +
+                                "/lattice-hyperdriver";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::string used;
+        I.cap = capture::OpenScreenSource(I.o.capture, I.o.output, dir + "/portal-restore-token", &used, err);
+        if (!I.cap) return false;
+        I.Log("screen capture: " + std::string(used == "portal" ? "desktop portal (ScreenCast)" : "compositor (ext-image-copy-capture)"));
+    }
     if (!I.sink.Open(err)) return false;
     I.mon.on_input = [&I](Clock::time_point) {
         if (I.suspended || I.killed) return;
@@ -521,14 +533,14 @@ bool ClientSession::Start(std::string* err) {
         if (I.rec.Open(root, &rerr)) {
             I.Log("recording to " + I.rec.Dir() + (pruned ? " (" + std::to_string(pruned) + " old session(s) removed)" : ""));
             I.rec.Event(0, "session", {{"client", I.o.client_name}, {"server", I.o.host},
-                                       {"screen", {I.cap.Width(), I.cap.Height()}}, {"frames", {I.W, I.H}},
+                                       {"screen", {I.cap->Width(), I.cap->Height()}}, {"frames", {I.W, I.H}},
                                        {"fps", I.fps}, {"privacy_masks", I.privacy}});
         } else {
             I.Log("recording off: " + rerr);
         }
     }
-    I.Log("connected: capturing " + I.cap.OutputName() + " " + std::to_string(I.cap.Width()) + "x" +
-          std::to_string(I.cap.Height()) + " -> frames " + std::to_string(I.W) + "x" + std::to_string(I.H) + " at " +
+    I.Log("connected: capturing " + I.cap->OutputName() + " " + std::to_string(I.cap->Width()) + "x" +
+          std::to_string(I.cap->Height()) + " -> frames " + std::to_string(I.W) + "x" + std::to_string(I.H) + " at " +
           std::to_string(static_cast<int>(I.fps)) + " fps");
     running_ = true;
     I.cap_th = std::thread([&I]() { I.CaptureLoop(); });

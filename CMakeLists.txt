@@ -15,6 +15,7 @@ pkg_check_modules(SSL REQUIRED IMPORTED_TARGET openssl>=3.5)
 pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
+pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)  # sd-bus, for the desktop portal
 pkg_get_variable(WAYLAND_SCANNER wayland-scanner wayland_scanner)
 
 # Wayland protocol glue (ext-image-copy-capture-v1 and its source protocol)
@@ -36,6 +37,7 @@ add_library(hd_core STATIC
   src/net/quic.cpp
   src/capture/wayland_capture.cpp
   src/capture/focus_watcher.cpp
+  src/capture/portal_capture.cpp
   src/session/action_policy.cpp
   src/session/recorder.cpp
   src/media/frame_encoder.cpp
@@ -45,7 +47,7 @@ add_library(hd_core STATIC
   src/audio/audio_source.cpp
   ${PROTO_SRCS})
 target_include_directories(hd_core PUBLIC ${CMAKE_SOURCE_DIR}/src ${GEN})
-target_link_libraries(hd_core PUBLIC PkgConfig::SSL PkgConfig::WAYLAND PkgConfig::TURBOJPEG PkgConfig::PIPEWIRE nlohmann_json::nlohmann_json Threads::Threads)
+target_link_libraries(hd_core PUBLIC PkgConfig::SSL PkgConfig::WAYLAND PkgConfig::TURBOJPEG PkgConfig::PIPEWIRE PkgConfig::SYSTEMD nlohmann_json::nlohmann_json Threads::Threads)
 target_compile_options(hd_core PRIVATE -O3 -Wall)
 
 add_executable(hyperdriver-cli src/app/cli.cpp)
