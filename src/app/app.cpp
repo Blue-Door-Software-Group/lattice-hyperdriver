@@ -837,6 +837,9 @@ private:
             Log("note: this desktop does not say which window has focus, so the window deny list cannot be enforced");
         connect_->setText("Disconnect");
         SetState("watching");
+        // the panel does not keep the keyboard after connecting (macOS makes a launched app frontmost; a spoken
+        // instruction never goes through the panel, so the agent would stay held)
+        ReleaseKeyboard();
     }
 
     void Disconnect() {
