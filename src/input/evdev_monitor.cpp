@@ -110,7 +110,18 @@ void EvdevMonitor::Loop() {
                 }
                 const auto now = Clock::now();
                 last_ = now.time_since_epoch().count();
-                if (on_input) on_input(now);
+                Kind kind = Kind::kMotion;
+                if (e.type == EV_KEY) {
+                    // touchpad contact and tool reports are motion, not a press
+                    const bool touch = e.code == BTN_TOUCH || (e.code >= BTN_TOOL_PEN && e.code <= BTN_TOOL_QUADTAP) ||
+                                       e.code == BTN_TOOL_QUINTTAP;
+                    if (e.value == 0) continue;  // release
+                    kind = touch ? Kind::kMotion : (e.code >= BTN_MISC && e.code < KEY_OK ? Kind::kPointer : Kind::kKey);
+                } else if (e.type == EV_REL && (e.code == REL_WHEEL || e.code == REL_HWHEEL || e.code == REL_WHEEL_HI_RES ||
+                                                e.code == REL_HWHEEL_HI_RES)) {
+                    kind = Kind::kPointer;
+                }
+                if (on_input) on_input(now, kind);
                 if (e.type == EV_KEY && e.code == KEY_ESC && e.value == 1) {
                     if (now - last_esc < std::chrono::milliseconds(400) && on_kill) on_kill();
                     last_esc = now;
