@@ -84,7 +84,9 @@ struct ClientSession::Impl {
             env += " with the " + d + " desktop";
             if (type && *type) env += std::string(" (") + type + ")";
         }
-        env += ". It is Linux: keyboard shortcuts use Ctrl, not Cmd.";
+        // Alt+F4 closes the focused window on GNOME, KDE, Xfce and labwc alike (seen: the model clicking the
+        // maximise button beside a 10-pixel close button and declaring the window closed)
+        env += ". It is Linux: keyboard shortcuts use Ctrl, not Cmd. Alt+F4 closes the focused window.";
         // the default browser's name, from its desktop entry
         std::string id;
         if (FILE* p = popen("xdg-settings get default-web-browser 2>/dev/null", "r")) {
