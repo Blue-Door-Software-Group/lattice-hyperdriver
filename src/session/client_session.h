@@ -53,6 +53,8 @@ public:
     // where a finished narration points (FR-C-61): fx, fy on the captured output (0..1); called right after on_say
     std::function<void(double fx, double fy)> on_point;
     std::function<void(bool talking)> on_ptt;  // the push-to-talk key went down / up
+    // the backend's live metrics (FR-B-71), as its JSON message, every ~2 s while the agent is active
+    std::function<void(const std::string& metrics_json)> on_metrics;
     std::function<void(const std::string& state)> on_status;              // watching / acting / paused / ...
     // an action as executed (fx, fy: its point on the captured output, 0..1; < 0 when it has none)
     std::function<void(const std::string& name, double fx, double fy, const std::string& status)> on_action;

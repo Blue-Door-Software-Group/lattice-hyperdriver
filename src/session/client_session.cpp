@@ -42,6 +42,9 @@ struct ClientSession::Impl {
     // FR-C-13: the connection dropped; the endpoint redials, and after it the agent waits for the user's say-so
     std::atomic<bool> reconnect_hold{false};
     std::atomic<double> rtt_ms{-1};
+    // FR-P-05: the backend's clock against ours, from the pong with the lowest round trip among the recent ones
+    std::deque<std::pair<int64_t, int64_t>> clock_samples;  // (rtt us, offset us)
+    Clock::time_point last_clock_sent{};
     std::mutex text_mu;
     std::string last_text;  // the user's last instruction, offered again after a reconnect
     void SendHello() {
@@ -435,12 +438,25 @@ struct ClientSession::Impl {
                 } else if (t == "welcome") {  // after a geometry change: the frame size for the new screen
                     new_h = j.value("height", 0);
                     new_w = j.value("width", 0);
-                } else if (t == "pong") {  // heartbeat reply: round trip
+                } else if (t == "pong") {  // heartbeat reply: round trip, and the backend's clock
                     if (j.contains("t_us") && j["t_us"].is_number_integer()) {
-                        const double r = (Us() - j["t_us"].get<int64_t>()) / 1000.0;
+                        const int64_t sent = j["t_us"].get<int64_t>(), now = Us();
+                        const double r = (now - sent) / 1000.0;
                         const double prev = rtt_ms.load();
                         rtt_ms = prev < 0 ? r : 0.8 * prev + 0.2 * r;
+                        if (j.contains("server_us") && j["server_us"].is_number_integer()) {
+                            clock_samples.emplace_back(now - sent, j["server_us"].get<int64_t>() - (sent + now) / 2);
+                            if (clock_samples.size() > 20) clock_samples.pop_front();
+                            if (Clock::now() - last_clock_sent > std::chrono::seconds(5) || clock_samples.size() == 3) {
+                                last_clock_sent = Clock::now();
+                                const auto best = *std::min_element(clock_samples.begin(), clock_samples.end());
+                                ep->Send(json{{"type", "clock"}, {"offset_us", best.second}, {"rtt_us", best.first}}.dump());
+                            }
+                        }
                     }
+                } else if (t == "metrics" || t == "backpressure") {
+                    rec.Event(Us(), t, j);
+                    if (t == "metrics" && self->on_metrics) self->on_metrics(j.dump());
                 } else if (t == "error") {
                     Log("server error: " + j.value("message", std::string()));
                 }
