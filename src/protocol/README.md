@@ -53,6 +53,7 @@ Client to backend:
 | `text` | `text`, `t_us` | typed (or recognised) user words |
 | `report` | `id`, `status` ("executed" / "dropped" / "refused" / "held"), `t_us`, `reason` | what happened to an action or a pending action; "held" is interim: the client is asking the user first (its own confirm-before-act categories) and sends the final report later |
 | `geometry` | `screen` {`width`, `height`} | the captured screen changed size mid-session (FR-C-27); the client sends no frames and runs no input actions until the backend's next `welcome` |
+| `clock` | `offset_us` | the client's estimate (from ping / pong, lowest round trip) of the backend's clock: backend steady-clock µs = client session µs + offset_us; lets the backend attribute latency per stage (FR-P-05) |
 | `focus` | `sensitive` (bool) | a sensitive field (e.g. a password box) has or lost focus; typing while it is set is held |
 | `user` | `state` ("override_start" / "override_end" / "pause" / "resume" / "kill") | the user took or returned control |
 | `ping` | `t_us` | clock sync and heartbeat (every second): a connection silent for 3 s can be replaced by a new one |
@@ -69,6 +70,8 @@ Backend to client:
 | `transcript` | `text`, `final` | what speech recognition heard so far (final: the utterance ended and went to the agent) |
 | `status` | `state` ("watching" / "thinking" / "acting" / "confirming" / "paused" / "stopped"), `detail` | agent state |
 | `pong` | `t_us` (the ping's), `server_us` | clock sync |
+| `metrics` | `ticks`, `rollbacks`, `frames`, `frames_dropped`, `receive_ms` (capture → taken by the backend), `vit_ms`, `prefill_ms`, `decode_ms`, `tick_ms` (medians), `safety_us`, `context_tokens`, `rebases`, `gpu_gib` | live metrics over the last ~2 s while the agent is active (FR-B-71) |
+| `backpressure` | `frames_dropped` | frames replaced by newer ones before the backend used them (FR-B-24); the client may lower its frame rate |
 | `error` | `message` | fatal for the session |
 
 Action ids increase per session (`action` and `pending` share them); the client executes each id at most once.

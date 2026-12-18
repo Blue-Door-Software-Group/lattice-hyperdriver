@@ -752,6 +752,19 @@ private:
                 if (done) self->Log("agent: " + QString::fromStdString(t));
             }, Qt::QueuedConnection);
         };
+        session_->on_metrics = [self](const std::string& m) {
+            QMetaObject::invokeMethod(self, [self, m]() {
+                const auto o = QJsonDocument::fromJson(QByteArray::fromStdString(m)).object();
+                auto f = [&](const char* k) { return QString::number(o.value(k).toDouble(), 'f', 0); };
+                self->state_->setToolTip(QString("Backend, last 2 s: tick %1 ms (vision %2, prefill %3, decode %4); "
+                                                 "frame capture to backend %5 ms; %6 frames, %7 dropped; context %8 "
+                                                 "tokens, %9 rebases; GPU %10 GiB")
+                                             .arg(f("tick_ms"), f("vit_ms"), f("prefill_ms"), f("decode_ms"),
+                                                  f("receive_ms"), f("frames"), f("frames_dropped"),
+                                                  f("context_tokens"), f("rebases"),
+                                                  QString::number(o.value("gpu_gib").toDouble(), 'f', 1)));
+            }, Qt::QueuedConnection);
+        };
         session_->on_ptt = [self](bool talking) {
             QMetaObject::invokeMethod(self, [self, talking]() {
                 if (talking) self->heard_->setText("Listening… (release the key when you are done)");
