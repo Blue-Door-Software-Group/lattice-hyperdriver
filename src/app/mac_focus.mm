@@ -38,4 +38,15 @@ void ConfigureOverlay(unsigned long long native_view) {
     w.hasShadow = NO;
 }
 
+void ConfigureControl(unsigned long long native_view) {
+    NSView* v = (__bridge NSView*)reinterpret_cast<void*>(native_view);
+    NSWindow* w = v.window;
+    if (!w) return;
+    w.level = NSStatusWindowLevel + 1;  // over the overlay
+    w.ignoresMouseEvents = NO;
+    w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
+                           NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+    w.hasShadow = NO;
+}
+
 }  // namespace hd::mac

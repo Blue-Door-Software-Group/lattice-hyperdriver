@@ -76,7 +76,17 @@ struct ClientSession::Impl {
         if (!was_suspended && !was_killed) return;
         rec.Event(Us(), "override", {{"state", "end"}, {"why", why}});
         Log(why + ": the agent has control again");
-        Status("watching");
+        Status(confirm_open ? "confirming" : "watching");  // a question still open keeps the agent at it
+    }
+
+    // Stop the task (Escape twice, or the Stop button): drop what is in flight; a new instruction hands control back
+    void Kill(const std::string& how) {
+        killed = true;  // an action in progress stops at its next step
+        sink.ReleaseAll();
+        if (ep) ep->Send(json{{"type", "user"}, {"state", "kill"}}.dump());
+        rec.Event(Us(), "kill", {{"how", how}});
+        Log(how + ": stopped");
+        Status("stopped");
     }
 
     void OnLost() {
@@ -89,6 +99,7 @@ struct ClientSession::Impl {
         if (open) {  // the question is moot: the backend that asked is gone
             if (self->on_confirm) self->on_confirm(open->id, ActionPolicy::Describe(open->msg), "connection lost", false);
             open.reset();
+            confirm_open = false;
             queued.clear();
         }
         rec.Event(Us(), "disconnected", json::object());
@@ -136,6 +147,13 @@ struct ClientSession::Impl {
         rec.Event(Us(), "mic_level", {{"from", v}, {"to", nv}, {"db", d.db}, {"why", d.why}});
     }
     std::vector<std::array<double, 4>> masks, privacy;
+    std::vector<std::array<double, 4>> controls;  // the client's own buttons: the agent never clicks there (mask_mu)
+    bool OnControls(double fx, double fy) {
+        std::lock_guard<std::mutex> g(mask_mu);
+        for (const auto& r : controls)
+            if (fx >= r[0] && fx < r[0] + r[2] && fy >= r[1] && fy < r[1] + r[3]) return true;
+        return false;
+    }
     Recorder rec;
     int64_t Us() const { return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count(); }
     std::mutex exec_mu;  // one action at a time; override waits for it
@@ -150,7 +168,8 @@ struct ClientSession::Impl {
         Clock::time_point at;
         uint64_t focus;  // the window that had focus when it was asked: focused again before an approved action runs
     };
-    std::optional<Open> open;
+    std::optional<Open> open;  // control thread only
+    std::atomic<bool> confirm_open{false};  // open, for other threads
     std::deque<std::pair<json, bool>> queued;  // (message, is pending) arriving while a confirmation is open
     std::mutex answer_mu;
     std::optional<std::pair<uint64_t, bool>> answer;
@@ -264,6 +283,13 @@ struct ClientSession::Impl {
             if (!has_xy) *reason = "no coordinate";
             return has_xy;
         };
+        // Hyperdriver's own controls (Stop, Allow, ...) are the user's: a click there could stop the agent or
+        // approve its own action
+        if (has_xy && name != "wait" && name != "mouse_move" && OnControls(fx, fy)) {
+            *reason = "that spot is under Hyperdriver's own controls; click another "
+                      "visible part of what you meant, or use the keyboard";
+            return "refused";
+        }
         if (name == "left_click" || name == "right_click" || name == "middle_click" || name == "double_click" ||
             name == "triple_click") {
             if (!need_xy()) return "refused";
@@ -306,6 +332,8 @@ struct ClientSession::Impl {
             else sink.Scroll(0, n);
         } else if (name == "wait" || name == "terminate" || name == "answer") {
             if (name == "answer" && self->on_say) self->on_say(p.value("text", ""), true);
+        } else if (name == "style_captions") {
+            if (self->on_style) self->on_style(p.dump());
         } else {
             *reason = "unknown action";
             return "refused";
@@ -334,6 +362,7 @@ struct ClientSession::Impl {
     void OpenConfirm(const json& j, const std::string& reason) {
         const uint64_t id = j.value("id", 0ULL);
         open = Open{j, id, Clock::now(), focus.FocusedToken()};
+        confirm_open = true;
         Log("waiting for the user to approve: " + ActionPolicy::Describe(j) + " (" + reason + ")");
         rec.Event(Us(), "confirm_open", {{"id", id}, {"what", ActionPolicy::Describe(j)}, {"reason", reason}});
         Status("confirming");
@@ -393,6 +422,7 @@ struct ClientSession::Impl {
     void CloseConfirm(bool approved, const std::string& why) {
         Open o = *open;
         open.reset();
+        confirm_open = false;
         if (self->on_confirm) self->on_confirm(o.id, ActionPolicy::Describe(o.msg), why, false);
         rec.Event(Us(), "confirm_close", {{"id", o.id}, {"approved", approved}, {"why", why}});
         std::deque<std::pair<json, bool>> rest;
@@ -580,14 +610,7 @@ bool ClientSession::Start(std::string* err) {
         I.Log("physical input: the user has control");
         I.Status("paused");
     };
-    I.mon.on_kill = [&I]() {
-        I.killed = true;
-        I.sink.ReleaseAll();
-        if (I.ep) I.ep->Send(json{{"type", "user"}, {"state", "kill"}}.dump());
-        I.rec.Event(I.Us(), "kill", json::object());
-        I.Log("Escape twice: stopped");
-        I.Status("stopped");
-    };
+    I.mon.on_kill = [&I]() { I.Kill("Escape twice"); };
     if (!I.o.ptt_key.empty()) {
         const int code = input::InputMonitor::KeyCode(I.o.ptt_key);
         if (code < 0) {
@@ -814,6 +837,11 @@ void ClientSession::SetMasks(std::vector<std::array<double, 4>> m) {
     impl_->masks = std::move(m);
 }
 
+void ClientSession::SetControlRects(std::vector<std::array<double, 4>> r) {
+    std::lock_guard<std::mutex> g(impl_->mask_mu);
+    impl_->controls = std::move(r);
+}
+
 void ClientSession::Confirm(uint64_t id, bool approve) {
     std::lock_guard<std::mutex> g(impl_->answer_mu);
     impl_->answer = std::make_pair(id, approve);
@@ -857,6 +885,10 @@ void ClientSession::SendText(const std::string& text) {
     impl_->rec.Event(impl_->Us(), "user_text", {{"text", text}});
     if (impl_->ep) impl_->ep->Send(json{{"type", "text"}, {"text", text}}.dump());
     impl_->HandBack("new instruction");  // giving the agent a task hands it control (also after a stop)
+}
+
+void ClientSession::Halt() {
+    if (running_) impl_->Kill("Stop button");
 }
 
 void ClientSession::Stop() {

@@ -69,6 +69,9 @@ public:
     // confirm-before-act: an action waits for the user's approval (open), or the question is over (!open: answered,
     // timed out or stopped). Answer with Confirm(id, approve).
     std::function<void(uint64_t id, const std::string& what, const std::string& reason, bool open)> on_confirm;
+    // the agent restyles its captions (the style_captions action, when the user asked): its params as JSON
+    // {"text_color", "background", "size", "position"}; "same" / size 0 keeps a setting, "default" restores it
+    std::function<void(const std::string& params_json)> on_style;
 
     explicit ClientSession(ClientOptions o);
     ~ClientSession();
@@ -100,6 +103,8 @@ public:
     // Regions of the captured output (fractions 0..1: x, y, w, h) blanked in every frame before it is sent: the
     // client's own overlay, so the model never reads it (FR-C-26).
     void SetMasks(std::vector<std::array<double, 4>> masks);
+    // Where the client's own buttons are (fractions, as SetMasks): the agent's clicks there are refused.
+    void SetControlRects(std::vector<std::array<double, 4>> rects);
     void SetPrivacyMasks(std::vector<std::array<double, 4>> masks);  // replaces ClientOptions::privacy_masks
     [[nodiscard]] std::string RecordingDir() const;  // "" when not recording
     // FR-C-12: round trip to the backend from the heartbeat (ms; < 0 before the first pong), and whether connected
@@ -114,6 +119,8 @@ public:
     void SetUiFocused(bool focused);
     // whether the window deny list can be enforced here (the compositor tells which window has focus)
     [[nodiscard]] bool FocusKnown() const;
+    // Stop the agent's task and stay connected (as Escape twice does): it watches until the next instruction.
+    void Halt();
     void Stop();                   // bye, release inputs, join
     [[nodiscard]] bool Running() const { return running_.load(); }
     [[nodiscard]] const ClientStats& Stats() const { return stats_; }

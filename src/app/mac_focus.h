@@ -9,5 +9,7 @@ void YieldKeyboardFocus();
 // the overlay window (status pill, say bubble, marks): above other windows and full-screen apps, on every Space,
 // never takes the mouse or the keyboard. ScreenCaptureKit leaves it out of the frames (this app is excluded).
 void ConfigureOverlay(unsigned long long native_view);
+// the badge and its cards: above other windows and full-screen apps, on every Space, and they take clicks
+void ConfigureControl(unsigned long long native_view);
 
 }  // namespace hd::mac

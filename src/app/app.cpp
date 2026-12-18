@@ -3,6 +3,7 @@
 // (labwc, sway) and KDE both are layer-shell surfaces at known positions, so they are blanked out of the frames the
 // agent sees (FR-C-26); elsewhere they are ordinary windows.
 #include <QApplication>
+#include <QBuffer>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -11,15 +12,19 @@
 #include <QFile>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGraphicsDropShadowEffect>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QKeyEvent>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
@@ -81,6 +86,8 @@ struct Settings {
     double auto_resume_s = 2.0;
     QString ptt_key = "rightctrl";  // push-to-talk (FR-C-31: the default way to talk); "" = off
     bool auto_mic_level = true;     // adjust the system microphone volume between sentences
+    bool advanced = false;          // show the advanced panel (connection, log, ...) besides the badge
+    QJsonObject caption;            // the captions' style (CaptionStyle), as the agent last set it
     QString masks;
     std::vector<std::array<double, 4>> Masks() const {
         std::vector<std::array<double, 4>> out;
@@ -129,6 +136,8 @@ struct Settings {
         masks = o.value("privacy_masks").toString();
         ptt_key = o.value("ptt_key").toString(ptt_key);
         auto_mic_level = o.value("auto_mic_level").toBool(auto_mic_level);
+        advanced = o.value("advanced_panel").toBool(advanced);
+        caption = o.value("caption_style").toObject();
     }
     void Save() const {
         QDir().mkpath(QFileInfo(Path()).absolutePath());
@@ -148,31 +157,62 @@ struct Settings {
                                           {"auto_resume_s", auto_resume_s},
                                           {"privacy_masks", masks},
                                           {"ptt_key", ptt_key},
-                                          {"auto_mic_level", auto_mic_level}})
+                                          {"auto_mic_level", auto_mic_level},
+                                          {"advanced_panel", advanced},
+                                          {"caption_style", caption}})
                     .toJson());
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);  // the token is a secret
     }
 };
 
-QColor StateColor(const QString& s) {
-    if (s == "acting") return QColor(255, 170, 40);
-    if (s == "paused") return QColor(120, 160, 255);
-    if (s == "confirming") return QColor(190, 110, 230);
-    if (s == "stopped" || s == "disconnected") return QColor(220, 70, 70);
-    return QColor(90, 200, 120);  // watching
-}
+// ---- the agent's captions ----
+// How the captions look. White on black at the top by default; the user can ask the agent to change it (the
+// style_captions action), and the change is kept.
+struct CaptionStyle {
+    QColor fg = QColor(255, 255, 255), bg = QColor(0x0b, 0x0d, 0x11);
+    int size = 16;              // text pixels
+    QString position = "top";   // top (under the badge) / center / bottom
+    QJsonObject ToJson() const {
+        return {{"text_color", fg.name()}, {"background", bg.name()}, {"size", size}, {"position", position}};
+    }
+    // style_captions params (also the saved form): "same", size 0, or anything not understood keeps a setting;
+    // "default" restores it
+    void Apply(const QJsonObject& o) {
+        const CaptionStyle d;
+        auto color = [](const QJsonValue& v, QColor* c, const QColor& def) {
+            const QString s = v.toString().trimmed().toLower();
+            if (s.isEmpty() || s == "same") return;
+            if (s == "default") {
+                *c = def;
+                return;
+            }
+            const QColor n = QColor::fromString(s);  // SVG names (red, darkblue) and #rrggbb
+            if (n.isValid()) *c = n;
+        };
+        color(o.value("text_color"), &fg, d.fg);
+        color(o.value("background"), &bg, d.bg);
+        const QJsonValue sz = o.value("size");
+        const double n = sz.isString() ? sz.toString().toDouble() : sz.toDouble();
+        if (n >= 1) size = std::clamp(static_cast<int>(n + 0.5), 10, 96);
+        const QString pos = o.value("position").toString().trimmed().toLower();
+        if (pos == "default") position = d.position;
+        else if (pos == "top" || pos == "center" || pos == "bottom") position = pos;
+    }
+};
 
 // ---- overlay: full screen, click-through (ADR 0001 D12 Overlay, in its fallback order) ----
-// What the panel needs from an overlay: show the agent's state and words, and say where it draws (to mask those
-// regions out of the frames, FR-C-26).
+// What the panel needs from an overlay: show the agent's words and marks, and say where it draws (to mask those
+// regions out of the frames, FR-C-26). The agent's state is the badge's (below).
 class OverlayIf {
 public:
     virtual ~OverlayIf() = default;
-    virtual void SetState(const QString& s) = 0;
+    // the agent's words, streamed (done: the sentence is complete)
     virtual void SetSay(const QString& t, bool done) = 0;
     // a mark on the screen (fractions of the captured output): "point", where the agent's words point (FR-C-61),
     // shown with the words; "action", where it just acted, for a moment (FR-C-63)
     virtual void SetMark(double fx, double fy, const QString& kind) = 0;
+    virtual void SetCaptionStyle(const CaptionStyle& s) = 0;
+    virtual void SetCaptionTop(int y) = 0;  // pixels from the screen's top: where "top" captions start
     [[nodiscard]] virtual std::vector<std::array<double, 4>> Masks() const = 0;
 };
 
@@ -186,11 +226,12 @@ public:
         setAttribute(Qt::WA_TranslucentBackground);
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setAttribute(Qt::WA_ShowWithoutActivating);
-        fade_.setSingleShot(true);
-        connect(&fade_, &QTimer::timeout, this, [this]() {
-            say_.clear();
-            if (mark_kind_ == "point") mark_kind_.clear();
-            update();
+        anim_.setInterval(30);
+        connect(&anim_, &QTimer::timeout, this, [this]() { Animate(); });
+        hold_.setSingleShot(true);
+        connect(&hold_, &QTimer::timeout, this, [this]() {
+            fading_ = true;
+            anim_.start();
         });
         mark_fade_.setSingleShot(true);
         connect(&mark_fade_, &QTimer::timeout, this, [this]() {
@@ -217,74 +258,146 @@ public:
         hd::mac::ConfigureOverlay(static_cast<unsigned long long>(winId()));
 #endif
     }
-    void SetState(const QString& s) override {
-        std::fprintf(stderr, "state: %s\n", s.toUtf8().constData());
-        state_ = s;
-        update();
-    }
     void SetSay(const QString& t, bool done) override {
-        say_ = t;
-        if (done) fade_.start(8000);
+        if (t.isEmpty() && !done) return;
+        // a new sentence starts again from the dot; a longer one keeps what is already shown
+        if (!t.startsWith(target_.left(shown_)) || fading_ || target_.isEmpty()) shown_ = 0;
+        target_ = t;
+        done_ = done;
+        fading_ = false;
+        alpha_ = 1;
+        hold_.stop();
+        held_ = false;
+        anim_.start();
         update();
     }
     void SetMark(double fx, double fy, const QString& kind) override {
-        if (kind == "action" && mark_kind_ == "point" && fade_.isActive()) return;  // the words' mark stays
+        if (kind == "action" && mark_kind_ == "point" && !target_.isEmpty()) return;  // the words' mark stays
         mark_ = QPointF(fx * width(), fy * height());
         mark_kind_ = kind;
         if (kind == "action") mark_fade_.start(700);
         update();
     }
-    // the regions this overlay draws on (fractions of the screen), for masking
+    void SetCaptionStyle(const CaptionStyle& s) override {
+        style_ = s;
+        update();
+    }
+    void SetCaptionTop(int y) override {
+        if (y == caption_top_) return;
+        caption_top_ = y;
+        update();
+    }
+    // the regions this overlay draws on (fractions of the screen), for masking: the caption at its full length,
+    // so the mask does not grow with each character
     std::vector<std::array<double, 4>> Masks() const override {
         std::vector<std::array<double, 4>> m;
         const double W = width(), H = height();
         if (W <= 0 || H <= 0) return m;
-        for (const QRect& r : {PillRect(), say_.isEmpty() ? QRect() : BubbleRect(), MarkRect()})
+        for (const QRect& r : {target_.isEmpty() ? QRect() : CaptionRect(target_), MarkRect()})
             if (!r.isEmpty()) m.push_back({r.x() / W, r.y() / H, r.width() / W, r.height() / H});
         return m;
     }
 
 protected:
-    QRect PillRect() const { return QRect(width() / 2 - 160, 6, 320, 30); }
-    QRect BubbleRect() const { return QRect(width() / 2 - 380, 42, 760, 64); }
+    // the caption's geometry for a text (the bubble grows as the text streams in)
+    struct Layout {
+        QRect bubble, text;
+        QPointF dot;
+        double dot_r = 0;
+        QFont font;
+    };
+    Layout CaptionLayout(const QString& text) const {
+        Layout l;
+        const double k = style_.size / 16.0;
+        l.font = font();
+        l.font.setPixelSize(style_.size);
+        l.font.setWeight(QFont::Medium);
+        const QFontMetrics fm(l.font);
+        const int padv = static_cast<int>(8 * k + 0.5), padh = static_cast<int>(18 * k + 0.5);
+        const int dot = static_cast<int>(13 * k + 0.5), gap = static_cast<int>(6 * k + 0.5);
+        const int max_w = std::min(static_cast<int>(480 * k), width() * 9 / 10);
+        const int max_text = std::max(40, max_w - 2 * padh - gap - dot);
+        QRect tr = text.isEmpty() ? QRect(0, 0, 0, fm.height())
+                                  : fm.boundingRect(QRect(0, 0, max_text, 100000), Qt::TextWordWrap | Qt::AlignHCenter, text);
+        tr.setHeight(std::max(tr.height(), fm.height()));
+        const int bw = tr.width() + 2 * padh + (text.isEmpty() ? 0 : gap) + dot;
+        const int bh = std::max(tr.height(), dot) + 2 * padv;
+        int y = caption_top_;
+        if (style_.position == "center") y = (height() - bh) / 2;
+        else if (style_.position == "bottom") y = height() - bh - 90;
+        l.bubble = QRect((width() - bw) / 2, y, bw, bh);
+        l.text = QRect(l.bubble.x() + padh, l.bubble.y() + (bh - tr.height()) / 2, tr.width(), tr.height());
+        l.dot_r = dot / 2.0;
+        l.dot = QPointF(l.text.right() + 1 + (text.isEmpty() ? 0 : gap) + l.dot_r, l.bubble.center().y() + 0.5);
+        return l;
+    }
+    QRect CaptionRect(const QString& text) const { return CaptionLayout(text).bubble.adjusted(-2, -2, 2, 6); }
     QRect MarkRect() const {
         if (mark_kind_.isEmpty()) return {};
         return QRect(static_cast<int>(mark_.x()) - 34, static_cast<int>(mark_.y()) - 34, 68, 68);
     }
+    void Animate() {
+        bool more = false;
+        if (shown_ < target_.size()) {  // stream out of the dot; catch up quickly when the words arrive fast
+            shown_ = std::min<int>(target_.size(), shown_ + std::max<int>(1, (target_.size() - shown_) / 5));
+            more = true;
+        }
+        const bool streaming = !done_ || shown_ < target_.size();
+        if (streaming) {
+            dot_ = 1;
+        } else if (dot_ > 0) {
+            dot_ = std::max(0.0, dot_ - 30.0 / 400);
+            more = true;
+        }
+        if (!streaming && !held_ && !fading_) {  // the whole sentence is out: keep it a while, longer for a question
+            held_ = true;
+            const bool question = target_.trimmed().endsWith('?');
+            hold_.start(question ? 30000 : std::clamp(2500 + 60 * static_cast<int>(target_.size()), 4000, 12000));
+        }
+        if (fading_) {
+            alpha_ -= 30.0 / 300;
+            if (alpha_ <= 0) {
+                alpha_ = 0;
+                fading_ = false;
+                target_.clear();
+                shown_ = 0;
+                if (mark_kind_ == "point") mark_kind_.clear();
+            } else {
+                more = true;
+            }
+        }
+        if (!more) anim_.stop();
+        update();
+    }
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        const QRect pill = PillRect();
-        p.setBrush(QColor(20, 24, 32, 215));
-        p.setPen(Qt::NoPen);
-        p.drawRoundedRect(pill, 15, 15);
-        p.setBrush(StateColor(state_));
-        p.drawEllipse(QPoint(pill.left() + 18, pill.center().y() + 1), 6, 6);
-        p.setPen(QColor(235, 238, 245));
-        QFont f = p.font();
-        f.setPointSize(11);
-        p.setFont(f);
-        p.drawText(pill.adjusted(32, 0, -10, 0), Qt::AlignVCenter | Qt::AlignLeft, "Hyperdriver — " + state_);
-        if (!say_.isEmpty()) {
-            const QRect b = BubbleRect();
-            const bool question = say_.trimmed().endsWith('?');
+        if (!target_.isEmpty()) {
+            const QString text = target_.left(shown_);
+            const Layout l = CaptionLayout(text);
+            p.setOpacity(alpha_);
             p.setPen(Qt::NoPen);
-            p.setBrush(question ? QColor(40, 60, 110, 230) : QColor(20, 24, 32, 215));
-            p.drawRoundedRect(b, 12, 12);
-            p.setPen(QColor(240, 242, 248));
-            f.setPointSize(12);
-            p.setFont(f);
-            p.drawText(b.adjusted(14, 6, -14, -6), Qt::AlignVCenter | Qt::AlignLeft | Qt::TextWordWrap, say_);
-        }
-        if (!mark_kind_.isEmpty()) {  // a ring at the mark; the words' mark is tied to the bubble by a line
-            const bool point = mark_kind_ == "point";
-            const QColor c = point ? QColor(255, 190, 40) : QColor(90, 160, 255);
-            if (point && !say_.isEmpty()) {
-                p.setPen(QPen(QColor(c.red(), c.green(), c.blue(), 170), 2, Qt::DashLine));
-                p.drawLine(QPointF(BubbleRect().center().x(), BubbleRect().bottom()), mark_);
+            p.setBrush(QColor(0, 0, 0, 60));  // a soft shadow
+            const double r = std::min(18.0 * style_.size / 16, l.bubble.height() / 2.0);
+            p.drawRoundedRect(QRectF(l.bubble).translated(0, 3).adjusted(-1, 0, 1, 2), r, r);
+            p.setBrush(style_.bg);
+            p.drawRoundedRect(l.bubble, r, r);
+            p.setPen(style_.fg);
+            p.setFont(l.font);
+            p.drawText(l.text, Qt::TextWordWrap | Qt::AlignHCenter | Qt::AlignVCenter, text);
+            if (dot_ > 0) {
+                p.setOpacity(alpha_ * dot_);
+                p.setPen(Qt::NoPen);
+                p.setBrush(style_.fg);
+                p.drawEllipse(l.dot, l.dot_r, l.dot_r);
             }
+            p.setOpacity(1);
+        }
+        if (!mark_kind_.isEmpty()) {  // a ring at the mark
+            const bool point = mark_kind_ == "point";
+            const QColor c = point ? QColor(0xff, 0xb5, 0x47) : QColor(90, 160, 255);
             p.setBrush(Qt::NoBrush);
-            p.setPen(QPen(c, 4));
+            p.setPen(QPen(c, 3));
             p.drawEllipse(mark_, 26, 26);
             p.setPen(QPen(QColor(20, 24, 32, 200), 1.5));
             p.drawEllipse(mark_, 29, 29);
@@ -292,15 +405,20 @@ protected:
     }
 
 private:
-    QString state_ = "disconnected", say_;
-    QTimer fade_, mark_fade_;
+    CaptionStyle style_;
+    int caption_top_ = 120;
+    QString target_;   // the sentence so far
+    int shown_ = 0;    // characters of it on screen
+    bool done_ = false, held_ = false, fading_ = false;
+    double alpha_ = 1, dot_ = 1;
+    QTimer anim_, hold_, mark_fade_;
     QPointF mark_;
     QString mark_kind_;
 };
 
 // GNOME Wayland has no layer-shell: the overlay runs as a helper process (this binary, --overlay-helper) on Qt's
 // xcb backend under XWayland, since one Qt process cannot use two display backends. JSON lines both ways:
-// to the helper {"state"} / {"say", "done"}; from it {"masks": [[x, y, w, h], ...]}.
+// to the helper {"say", "done"} / {"mark", "kind"} / {"style"} / {"caption_top"}; from it {"masks": [[x, y, w, h], ...]}.
 class OverlayHelper : public QObject, public OverlayIf {
 public:
     bool Start(QString* err) {
@@ -335,11 +453,12 @@ public:
             if (!p_.waitForFinished(1000)) p_.kill();
         }
     }
-    void SetState(const QString& s) override { Write(QJsonObject{{"state", s}}); }
     void SetSay(const QString& t, bool done) override { Write(QJsonObject{{"say", t}, {"done", done}}); }
     void SetMark(double fx, double fy, const QString& kind) override {
         Write(QJsonObject{{"mark", QJsonArray{fx, fy}}, {"kind", kind}});
     }
+    void SetCaptionStyle(const CaptionStyle& s) override { Write(QJsonObject{{"style", s.ToJson()}}); }
+    void SetCaptionTop(int y) override { Write(QJsonObject{{"caption_top", y}}); }
     std::vector<std::array<double, 4>> Masks() const override { return masks_; }
 
 private:
@@ -350,12 +469,13 @@ private:
     std::vector<std::array<double, 4>> masks_;
 };
 
-// No overlay at all: the panel shows state and words (the last resort in the ADR's order).
+// No overlay at all: the panel shows the words (the last resort in the ADR's order).
 class NoOverlay : public OverlayIf {
 public:
-    void SetState(const QString&) override {}
     void SetSay(const QString&, bool) override {}
     void SetMark(double, double, const QString&) override {}
+    void SetCaptionStyle(const CaptionStyle&) override {}
+    void SetCaptionTop(int) override {}
     std::vector<std::array<double, 4>> Masks() const override { return {}; }
 };
 
@@ -377,12 +497,17 @@ int RunOverlayHelper(QApplication& app) {
         while ((nl = buf.indexOf('\n')) >= 0) {
             const auto o = QJsonDocument::fromJson(buf.left(nl)).object();
             buf.remove(0, nl + 1);
-            if (o.contains("state")) ov.SetState(o.value("state").toString());
             if (o.contains("say")) ov.SetSay(o.value("say").toString(), o.value("done").toBool());
             if (o.contains("mark")) {
                 const auto m = o.value("mark").toArray();
                 if (m.size() == 2) ov.SetMark(m[0].toDouble(), m[1].toDouble(), o.value("kind").toString());
             }
+            if (o.contains("style")) {
+                CaptionStyle s;
+                s.Apply(o.value("style").toObject());
+                ov.SetCaptionStyle(s);
+            }
+            if (o.contains("caption_top")) ov.SetCaptionTop(o.value("caption_top").toInt());
         }
     });
     QString last;
@@ -400,6 +525,319 @@ int RunOverlayHelper(QApplication& app) {
     t.start(100);
     return app.exec();
 }
+
+// A top-level window of ours at a known place on the primary screen. Layer surfaces cannot learn where the
+// compositor put them, so each one places itself and remembers where (screen pixels, from the top left).
+QRect ScreenRect(QWidget* w, const QRect& placed) {
+    if (!w || !w->isVisible()) return {};
+    if (LayerShell()) return placed;
+    const QRect g = w->frameGeometry();
+    return g.translated(-QGuiApplication::primaryScreen()->geometry().topLeft());
+}
+std::array<double, 4> Frac(const QRect& r) {
+    const QRect s = QGuiApplication::primaryScreen()->geometry();
+    return {static_cast<double>(r.x()) / s.width(), static_cast<double>(r.y()) / s.height(),
+            static_cast<double>(r.width()) / s.width(), static_cast<double>(r.height()) / s.height()};
+}
+
+// ---- the badge: the compact UI (top centre) ----
+// A dark disc with the rocket, ringed in the agent's state colour, and under it the status pill: "Listening" /
+// "Working" with a stop button, or a Talk button. The disc opens the menu (type an instruction, settings, the
+// advanced panel). It never takes the keyboard.
+class Badge : public QWidget {
+public:
+    enum class Mode { Off, Connecting, Idle, Listening, Working, Paused };
+    std::function<void()> on_pill;
+    std::function<void(QPoint at)> on_menu;  // at: where the menu opens (global)
+    std::function<void(bool over)> on_hover;
+
+    static constexpr int kW = 240, kH = 112, kTop = 6;
+    static constexpr int kCy = 42, kRing = 32, kHalo = 38;  // disc centre and radii
+    static constexpr int kPillTop = kCy + kRing - 4, kPillH = 32;
+
+    Badge() {
+        setWindowTitle("Hyperdriver");
+        setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setFocusPolicy(Qt::NoFocus);
+        setMouseTracking(true);
+        resize(kW, kH);
+        // the rocket (Lucide's, ISC licence), through Qt's SVG image plugin when present
+        static const char kRocket[] =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' "
+            "stroke='#fff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>"
+            "<path d='M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z'/>"
+            "<path d='M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z'/>"
+            "<path d='M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0'/><path d='M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5'/></svg>";
+        QByteArray data(kRocket);
+        QBuffer buf(&data);
+        QImageReader r(&buf, "svg");
+        const qreal dpr = QGuiApplication::primaryScreen() ? QGuiApplication::primaryScreen()->devicePixelRatio() : 1;
+        r.setScaledSize(QSize(static_cast<int>(28 * dpr), static_cast<int>(28 * dpr)));
+        rocket_ = r.read();
+        rocket_.setDevicePixelRatio(dpr);
+    }
+    void Place() {
+        winId();
+        const QRect s = QGuiApplication::primaryScreen()->geometry();
+        placed_ = QRect((s.width() - kW) / 2, kTop, kW, kH);
+        if (LayerShell()) {
+#ifdef HD_LAYER_SHELL
+            auto* lw = LayerShellQt::Window::get(windowHandle());
+            lw->setLayer(LayerShellQt::Window::LayerOverlay);
+            lw->setAnchors(LayerShellQt::Window::Anchors(LayerShellQt::Window::AnchorTop));
+            lw->setMargins(QMargins(0, kTop, 0, 0));
+            lw->setExclusiveZone(-1);  // over any top bar, at a place we know (for masks)
+            lw->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+            lw->setScope("hyperdriver-badge");
+#endif
+        } else {
+            const QRect a = QGuiApplication::primaryScreen()->availableGeometry();
+            move(a.x() + (a.width() - kW) / 2, a.y() + kTop);
+            placed_ = QRect(a.x() + (a.width() - kW) / 2 - s.x(), a.y() + kTop - s.y(), kW, kH);
+        }
+        show();
+#ifdef __APPLE__
+        hd::mac::ConfigureControl(static_cast<unsigned long long>(winId()));
+#endif
+    }
+    void SetMode(Mode m) {
+        if (m == mode_) return;
+        mode_ = m;
+        update();
+    }
+    [[nodiscard]] Mode GetMode() const { return mode_; }
+    // on the screen (pixels): all of it, and where the pill ends (captions and cards go below)
+    [[nodiscard]] QRect Rect() const { return ScreenRect(const_cast<Badge*>(this), placed_); }
+    [[nodiscard]] int PillBottom() const { return Rect().y() + kPillTop + kPillH; }
+    // the parts that take clicks (for the agent's guard): the disc and the pill
+    [[nodiscard]] QRect HitRect() const {
+        const QRect r = Rect();
+        if (r.isEmpty()) return r;
+        const QRect p = PillRect();
+        const int x0 = std::min(p.left(), kW / 2 - kHalo), x1 = std::max(p.right(), kW / 2 + kHalo);
+        return QRect(r.x() + x0, r.y() + kCy - kHalo, x1 - x0 + 1, kPillTop + kPillH - (kCy - kHalo));
+    }
+
+protected:
+    QString Label() const {
+        switch (mode_) {
+            case Mode::Connecting: return "Connecting…";
+            case Mode::Listening: return "Listening";
+            case Mode::Working: return "Working";
+            case Mode::Paused: return "Paused";
+            default: return "Talk";
+        }
+    }
+    bool Talk() const { return mode_ == Mode::Off || mode_ == Mode::Idle; }
+    QFont PillFont() const {
+        QFont f = font();
+        f.setPixelSize(14);
+        f.setWeight(QFont::Medium);
+        return f;
+    }
+    QRect PillRect() const {
+        const int tw = QFontMetrics(PillFont()).horizontalAdvance(Label());
+        int w;
+        if (Talk()) w = 12 + 14 + 8 + tw + 12;
+        else if (mode_ == Mode::Connecting) w = 14 + tw + 14;
+        else w = 12 + tw + 8 + 24 + 6;
+        return QRect((kW - w) / 2, kPillTop, w, kPillH);
+    }
+    QColor Ring() const {
+        switch (mode_) {
+            case Mode::Listening: return QColor(0x2f, 0xe0, 0xa0);
+            case Mode::Working: return QColor(0xff, 0xb5, 0x47);
+            case Mode::Paused: return QColor(0x78, 0xa0, 0xff);
+            default: return QColor(0x5b, 0x65, 0x73);
+        }
+    }
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const QPointF c(kW / 2.0, kCy);
+        // the pill first: it sits behind the disc, its top tucked under the ring
+        const QRect pill = PillRect();
+        p.setPen(Qt::NoPen);
+        for (int i = 3; i >= 1; --i) {  // a soft shadow
+            p.setBrush(QColor(0, 0, 0, 22));
+            p.drawRoundedRect(QRectF(pill).adjusted(-i, -i + 3, i, i + 3), 16 + i, 16 + i);
+        }
+        p.setBrush(QColor(244, 246, 249));
+        p.drawRoundedRect(pill, 16, 16);
+        const QColor ink(0x14, 0x18, 0x1f);
+        p.setFont(PillFont());
+        const QFontMetrics fm(PillFont());
+        if (Talk()) {  // a microphone, then "Talk"
+            const double ix = pill.x() + 12, iy = pill.center().y() - 7 + 0.5, k = 14.0 / 24;
+            p.setPen(QPen(ink, 2.4 * k, Qt::SolidLine, Qt::RoundCap));
+            p.setBrush(Qt::NoBrush);
+            p.drawRoundedRect(QRectF(ix + 9 * k, iy + 3 * k, 6 * k, 12 * k), 3 * k, 3 * k);
+            p.drawArc(QRectF(ix + 5 * k, iy + 4 * k, 14 * k, 14 * k), 180 * 16, 180 * 16);
+            p.drawLine(QPointF(ix + 12 * k, iy + 18 * k), QPointF(ix + 12 * k, iy + 21 * k));
+            p.setPen(ink);
+            p.drawText(QRect(pill.x() + 12 + 14 + 8, pill.y(), fm.horizontalAdvance(Label()) + 2, pill.height()),
+                       Qt::AlignVCenter | Qt::AlignLeft, Label());
+        } else if (mode_ == Mode::Connecting) {
+            p.setPen(ink);
+            p.drawText(pill, Qt::AlignCenter, Label());
+        } else {  // the label, then a dark round button: stop (a square) or carry on (a triangle)
+            p.setPen(ink);
+            p.drawText(QRect(pill.x() + 12, pill.y(), fm.horizontalAdvance(Label()) + 2, pill.height()),
+                       Qt::AlignVCenter | Qt::AlignLeft, Label());
+            const QPointF b(pill.right() - 6 - 12 + 1, pill.center().y() + 0.5);
+            p.setPen(Qt::NoPen);
+            p.setBrush(ink);
+            p.drawEllipse(b, 12, 12);
+            p.setBrush(Qt::white);
+            if (mode_ == Mode::Paused) {
+                QPainterPath tri;
+                tri.moveTo(b + QPointF(-3, -5));
+                tri.lineTo(b + QPointF(5, 0));
+                tri.lineTo(b + QPointF(-3, 5));
+                tri.closeSubpath();
+                p.drawPath(tri);
+            } else {
+                p.drawRoundedRect(QRectF(b.x() - 4.5, b.y() - 4.5, 9, 9), 2, 2);
+            }
+        }
+        // the disc: halo, ring, dark face, rocket
+        const QColor ring = Ring();
+        p.setPen(Qt::NoPen);
+        if (mode_ == Mode::Listening || mode_ == Mode::Working || mode_ == Mode::Paused) {
+            p.setBrush(QColor(ring.red(), ring.green(), ring.blue(), 64));
+            p.drawEllipse(c, kHalo, kHalo);
+        }
+        p.setBrush(ring);
+        p.drawEllipse(c, kRing, kRing);
+        p.setBrush(QColor(0x11, 0x16, 0x1d));
+        p.drawEllipse(c, kRing - 3, kRing - 3);
+        if (!rocket_.isNull()) {
+            p.drawImage(QPointF(c.x() - 14, c.y() - 14), rocket_);
+        } else {  // no SVG plugin: a plain rocket
+            QPainterPath r;
+            r.moveTo(c + QPointF(9, -9));
+            r.cubicTo(c + QPointF(9, -2), c + QPointF(4, 3), c + QPointF(-1, 6));
+            r.lineTo(c + QPointF(-6, 1));
+            r.cubicTo(c + QPointF(-3, -4), c + QPointF(2, -9), c + QPointF(9, -9));
+            p.setPen(QPen(Qt::white, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(r);
+            p.drawLine(c + QPointF(-5, 5), c + QPointF(-9, 9));
+        }
+    }
+    int Hit(const QPoint& pt) const {  // 1 the pill, 2 the disc, 0 neither
+        if (PillRect().contains(pt)) return 1;
+        const QPointF d = QPointF(pt) - QPointF(kW / 2.0, kCy);
+        return d.x() * d.x() + d.y() * d.y() <= kRing * kRing ? 2 : 0;
+    }
+    void mouseMoveEvent(QMouseEvent* e) override {
+        const int h = Hit(e->position().toPoint());
+        setCursor(h == 2 || (h == 1 && mode_ != Mode::Connecting) ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    }
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() != Qt::LeftButton && e->button() != Qt::RightButton) return;
+        const int h = Hit(e->position().toPoint());
+        if (h == 1 && e->button() == Qt::LeftButton && on_pill) on_pill();
+        else if ((h == 2 || e->button() == Qt::RightButton) && on_menu)
+            on_menu(mapToGlobal(QPoint(kW / 2 - 30, kCy + kRing + 2)));
+    }
+    void enterEvent(QEnterEvent* e) override {
+        if (on_hover) on_hover(true);
+        QWidget::enterEvent(e);
+    }
+    void leaveEvent(QEvent* e) override {
+        if (on_hover) on_hover(false);
+        QWidget::leaveEvent(e);
+    }
+
+private:
+    Mode mode_ = Mode::Off;
+    QRect placed_;
+    QImage rocket_;
+};
+
+// ---- cards under the badge: typing an instruction, or a question before an action ----
+class Card : public QWidget {
+public:
+    std::function<void(bool over)> on_hover;
+    // keyboard: the card takes the keyboard while shown (typing an instruction); otherwise it never does
+    Card(const char* scope, bool keyboard) : scope_(scope), keyboard_(keyboard) {
+        setWindowTitle("Hyperdriver");
+        setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool |
+                       (keyboard ? Qt::WindowFlags() : Qt::WindowDoesNotAcceptFocus));
+        if (!keyboard) setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_TranslucentBackground);
+        auto* outer = new QVBoxLayout(this);
+        outer->setContentsMargins(6, 4, 6, 10);  // room for the shadow
+        box_ = new QFrame();
+        box_->setObjectName("card");
+        box_->setStyleSheet("#card { background: rgb(244,246,249); border-radius: 14px; }"
+                            "QLabel { color: #14181f; }"
+                            "QLineEdit { border: none; background: transparent; font-size: 15px; color: #14181f; }"
+                            "QPushButton { border: none; border-radius: 13px; padding: 5px 14px; font-weight: 500; "
+                            "background: #dde2e9; color: #14181f; }"
+                            "QPushButton#primary { background: #14181f; color: white; }");
+        auto* shadow = new QGraphicsDropShadowEffect(box_);
+        shadow->setBlurRadius(14);
+        shadow->setOffset(0, 3);
+        shadow->setColor(QColor(0, 0, 0, 70));
+        box_->setGraphicsEffect(shadow);
+        outer->addWidget(box_);
+        body_ = new QVBoxLayout(box_);
+        body_->setContentsMargins(16, 10, 16, 10);
+    }
+    QVBoxLayout* Body() { return body_; }
+    // show centred at y (screen pixels from the top)
+    void ShowAt(int y) {
+        const bool keyboard = keyboard_;
+        winId();
+        setFixedWidth(kW);
+        adjustSize();
+        const QRect s = QGuiApplication::primaryScreen()->geometry();
+        placed_ = QRect((s.width() - width()) / 2, y, width(), height());
+        if (LayerShell()) {
+#ifdef HD_LAYER_SHELL
+            auto* lw = LayerShellQt::Window::get(windowHandle());
+            lw->setLayer(LayerShellQt::Window::LayerOverlay);
+            lw->setAnchors(LayerShellQt::Window::Anchors(LayerShellQt::Window::AnchorTop));
+            lw->setMargins(QMargins(0, y, 0, 0));
+            lw->setExclusiveZone(-1);
+            lw->setKeyboardInteractivity(keyboard ? LayerShellQt::Window::KeyboardInteractivityExclusive
+                                                  : LayerShellQt::Window::KeyboardInteractivityNone);
+            lw->setScope(scope_);
+#endif
+        } else {
+            move(s.x() + placed_.x(), s.y() + y);
+        }
+        show();
+        raise();
+#ifdef __APPLE__
+        hd::mac::ConfigureControl(static_cast<unsigned long long>(winId()));
+#endif
+        if (keyboard) activateWindow();
+    }
+    [[nodiscard]] QRect Rect() const { return ScreenRect(const_cast<Card*>(this), placed_); }
+    static constexpr int kW = 440;
+
+protected:
+    void enterEvent(QEnterEvent* e) override {
+        if (on_hover) on_hover(true);
+        QWidget::enterEvent(e);
+    }
+    void leaveEvent(QEvent* e) override {
+        if (on_hover) on_hover(false);
+        QWidget::leaveEvent(e);
+    }
+
+private:
+    const char* scope_;
+    bool keyboard_;
+    QFrame* box_;
+    QVBoxLayout* body_;
+    QRect placed_;
+};
 
 QString PttLabel(const QString& k) {
     if (k == "rightctrl") return "Right Ctrl";
@@ -541,11 +979,17 @@ private:
 };
 
 // ---- the panel ----
+// The controller: it owns the session. Shown as the advanced panel (connection, instruction field, log); the
+// compact UI is the badge, its menu and the cards under it.
 class Panel : public QWidget {
 public:
-    Panel(OverlayIf* ov) : ov_(ov) {
+    // compact: the badge is the UI (where the overlay works: layer shell, X11, macOS); otherwise the panel only
+    Panel(OverlayIf* ov, bool compact) : ov_(ov), compact_(compact) {
         setWindowTitle("Hyperdriver");
         settings_.Load();
+        style_.Apply(settings_.caption);
+        ov_->SetCaptionStyle(style_);
+        BuildCompact();
         // opaque: a layer surface shows whatever is under it where the widget does not paint
         QPalette pal = palette();
         pal.setColor(QPalette::Window, QColor(246, 247, 249));
@@ -629,12 +1073,7 @@ public:
         hint_->setStyleSheet("QLabel { color: gray; font-size: 11px; }");
         v->addWidget(hint_);
 
-        connect(gear, &QPushButton::clicked, this, [this]() {
-            SettingsDialog(&settings_, this).exec();
-            ReleaseKeyboard();
-            hint_->setText(HintText());
-            if (session_) session_->SetPolicy(settings_.Policy()), session_->SetPrivacyMasks(settings_.Masks());
-        });
+        connect(gear, &QPushButton::clicked, this, [this]() { OpenSettings(); });
         connect(connect_, &QPushButton::clicked, this, [this]() { session_ ? Disconnect() : Connect(); });
         connect(send, &QPushButton::clicked, this, [this]() { Send(); });
         text_->installEventFilter(this);
@@ -656,11 +1095,12 @@ public:
             std::string err;
             // Mic: listen until clicked again (only speech is sent; a pause ends a sentence)
             if (on && !session_->StartListening(&err)) {
-                Log("microphone: " + QString::fromStdString(err));
+                Notice("microphone: " + QString::fromStdString(err));
                 mic_->setChecked(false);
             } else if (!on) {
                 session_->StopMic();  // also stops listening
             }
+            UpdateBadge();
         });
         connect(watch_, &QCheckBox::toggled, this, [this](bool on) {
             ReleaseKeyboard();
@@ -714,6 +1154,14 @@ public:
     }
 
     void Place() {
+        if (compact_) {
+            badge_->Place();
+            RelayoutTop();
+        }
+        if (compact_ && !settings_.advanced) return;  // the advanced panel stays hidden until asked for
+        PlacePanel();
+    }
+    void PlacePanel() {
         winId();
         const QSize sz(440, 460);
         if (LayerShell()) {
@@ -729,15 +1177,15 @@ public:
         }
         resize(sz);
         show();
+        panel_placed_ = true;
     }
 
-    // panel region on screen (fractions), when its position is known (layer shell, bottom-right)
-    std::vector<std::array<double, 4>> Masks() const {
-        if (!LayerShell()) return {};
+    // the panel on the screen (pixels), when shown and its position is known (layer shell: bottom-right)
+    QRect PanelRect() const {
+        if (!isVisible()) return {};
+        if (!LayerShell()) return frameGeometry().translated(-QGuiApplication::primaryScreen()->geometry().topLeft());
         const QRect s = QGuiApplication::primaryScreen()->geometry();
-        const double x = s.width() - width() - 12, y = s.height() - height() - 12;
-        return {{x / s.width(), y / s.height(), static_cast<double>(width()) / s.width(),
-                 static_cast<double>(height()) / s.height()}};
+        return QRect(s.width() - width() - 12, s.height() - height() - 12, width(), height());
     }
 
 private:
@@ -749,8 +1197,9 @@ private:
         std::fprintf(stderr, "state: %s\n", s.toUtf8().constData());
         state_name_ = s;
         state_->setText(s);
-        ov_->SetState(s);
         carry_->setEnabled(s == "paused");
+        if (s != "watching" && s != "connecting") task_sent_ = false;  // the backend has the task (or it ended)
+        UpdateBadge();
     }
 
     void Connect() {
@@ -783,7 +1232,7 @@ private:
         session_->on_transcript = [self](const std::string& t, bool final) {
             QMetaObject::invokeMethod(self, [self, t, final]() {
                 self->heard_->setText((final ? "Heard: " : "Hearing: ") + QString::fromStdString(t));
-                if (final) self->Log("you said: " + QString::fromStdString(t));
+                if (final) self->Log("you said: " + QString::fromStdString(t)), self->TaskSent();
             }, Qt::QueuedConnection);
         };
         session_->on_say = [self](const std::string& t, bool done) {
@@ -823,7 +1272,7 @@ private:
         session_->on_confirm = [self](uint64_t id, const std::string& what, const std::string& why, bool open) {
             QMetaObject::invokeMethod(self, [self, id, what, why, open]() {
                 if (!open) {
-                    if (self->confirm_id_ == id) self->confirm_id_ = 0, self->confirm_box_->hide();
+                    if (self->confirm_id_ == id) self->confirm_id_ = 0, self->confirm_box_->hide(), self->HideConfirmCard();
                     if (!why.empty()) self->Log("not done: " + QString::fromStdString(what) + " (" + QString::fromStdString(why) + ")");
                     return;
                 }
@@ -831,13 +1280,23 @@ private:
                 self->confirm_what_->setText("Allow the agent to " + QString::fromStdString(what) + "?");
                 self->confirm_why_->setText("Asking because: " + QString::fromStdString(why));
                 self->confirm_box_->show();
-                self->raise();
+                if (self->isVisible()) self->raise();
+                self->ShowConfirmCard(QString::fromStdString(what), QString::fromStdString(why));
+            }, Qt::QueuedConnection);
+        };
+        session_->on_style = [self](const std::string& params) {
+            QMetaObject::invokeMethod(self, [self, params]() {
+                self->style_.Apply(QJsonDocument::fromJson(QByteArray::fromStdString(params)).object());
+                self->settings_.caption = self->style_.ToJson();
+                self->settings_.Save();
+                self->ov_->SetCaptionStyle(self->style_);
+                self->Log("caption style: " + QString::fromUtf8(QJsonDocument(self->settings_.caption).toJson(QJsonDocument::Compact)));
             }, Qt::QueuedConnection);
         };
         std::string err;
         SetState("connecting");
         if (!session_->Start(&err)) {
-            Log("could not connect: " + QString::fromStdString(err));
+            Notice("could not connect: " + QString::fromStdString(err));
             Log("setup check:\n" + QString::fromStdString(hd::FormatSetup(hd::CheckSetup())));
             session_.reset();
             SetState("disconnected");
@@ -860,6 +1319,7 @@ private:
         session_.reset();
         confirm_id_ = 0;
         confirm_box_->hide();
+        HideConfirmCard();
         mic_->setChecked(false);
         heard_->clear();
         connect_->setText("Connect");
@@ -874,6 +1334,7 @@ private:
         session_->SendText(t.toStdString());  // hands control back too: typing it was the user's own input
         Log("you: " + t);
         text_->clear();
+        TaskSent();
         ReleaseKeyboard();
     }
 
@@ -914,28 +1375,239 @@ private:
     }
 
     bool eventFilter(QObject* o, QEvent* e) override {
+        if (o == ask_edit_ && e->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(e)->key() == Qt::Key_Escape) {
+            HideAsk();
+            return true;
+        }
         if (o == text_ && e->type() == QEvent::MouseButtonPress) SetKeyboard(true);
         if (o == text_ && e->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(e)->key() == Qt::Key_Escape)
             SetKeyboard(false);
         return QWidget::eventFilter(o, e);
     }
     void enterEvent(QEnterEvent* e) override {
-        if (session_) session_->SetPointerOverUi(true);
+        SetHover(1, true);
         QWidget::enterEvent(e);
     }
     void leaveEvent(QEvent* e) override {
         SetKeyboard(false);
-        if (session_) session_->SetPointerOverUi(false);
+        SetHover(1, false);
         QWidget::leaveEvent(e);
     }
+    // the pointer is over one of our windows (bits: 1 panel, 2 badge, 4 typing card, 8 question card)
+    void SetHover(int bit, bool on) {
+        hover_ = on ? (hover_ | bit) : (hover_ & ~bit);
+        if (session_) session_->SetPointerOverUi(hover_ != 0);
+    }
 
-    void PushMasks() {  // the client's own UI is blanked from every frame (FR-C-26)
+    void OpenSettings() {
+        SettingsDialog(&settings_, this).exec();
+        ReleaseKeyboard();
+        hint_->setText(HintText());
+        if (session_) session_->SetPolicy(settings_.Policy()), session_->SetPrivacyMasks(settings_.Masks());
+    }
+
+    // ---- the compact UI ----
+    void BuildCompact() {
+        badge_ = std::make_unique<Badge>();
+        ask_ = std::make_unique<Card>("hyperdriver-ask", /*keyboard=*/true);
+        confirm_card_ = std::make_unique<Card>("hyperdriver-confirm", /*keyboard=*/false);
+        if (!compact_) return;
+        badge_->on_pill = [this]() { OnPill(); };
+        badge_->on_menu = [this](QPoint at) { ShowMenu(at); };
+        badge_->on_hover = [this](bool on) { SetHover(2, on); };
+        ask_->on_hover = [this](bool on) { SetHover(4, on); };
+        confirm_card_->on_hover = [this](bool on) { SetHover(8, on); };
+        ask_edit_ = new QLineEdit();
+        ask_edit_->setPlaceholderText("Tell the agent what to do…");
+        ask_edit_->installEventFilter(this);
+        auto* hint = new QLabel("Enter sends · Esc closes");
+        hint->setStyleSheet("QLabel { color: #5b6573; font-size: 11px; }");
+        ask_->Body()->addWidget(ask_edit_);
+        ask_->Body()->addWidget(hint);
+        connect(ask_edit_, &QLineEdit::returnPressed, this, [this]() {
+            const QString t = ask_edit_->text().trimmed();
+            HideAsk();
+            // the card is gone: the keyboard is not ours any more (Qt reports that later), so the instruction
+            // does not arrive while the agent is still held for the card
+            ui_focused_ = false;
+            if (session_) session_->SetUiFocused(false);
+            if (t.isEmpty()) return;
+            text_->setText(t);
+            Send();
+        });
+        ask_idle_.setSingleShot(true);
+        ask_idle_.setInterval(30000);  // the agent is held while we have the keyboard: give it back eventually
+        connect(&ask_idle_, &QTimer::timeout, this, [this]() { HideAsk(); });
+        connect(ask_edit_, &QLineEdit::textEdited, this, [this]() { ask_idle_.start(); });
+        card_what_ = new QLabel();
+        card_what_->setWordWrap(true);
+        card_what_->setStyleSheet("QLabel { font-weight: 600; font-size: 14px; }");
+        card_why_ = new QLabel();
+        card_why_->setWordWrap(true);
+        card_why_->setStyleSheet("QLabel { color: #5b6573; font-size: 12px; }");
+        auto* row = new QHBoxLayout();
+        auto* deny = new QPushButton("Deny");
+        auto* allow = new QPushButton("Allow");
+        allow->setObjectName("primary");
+        for (auto* b : {deny, allow}) b->setFocusPolicy(Qt::NoFocus), b->setCursor(Qt::PointingHandCursor);
+        row->addStretch(1);
+        row->addWidget(deny);
+        row->addWidget(allow);
+        confirm_card_->Body()->addWidget(card_what_);
+        confirm_card_->Body()->addWidget(card_why_);
+        confirm_card_->Body()->addLayout(row);
+        connect(allow, &QPushButton::clicked, this, [this]() { Answer(true); });
+        connect(deny, &QPushButton::clicked, this, [this]() { Answer(false); });
+        task_hold_.setSingleShot(true);
+        task_hold_.setInterval(4000);
+        connect(&task_hold_, &QTimer::timeout, this, [this]() {
+            task_sent_ = false;
+            UpdateBadge();
+        });
+    }
+    // the user gave the agent a task: Working until the backend's own state takes over
+    void TaskSent() {
+        task_sent_ = true;
+        task_hold_.start();
+        UpdateBadge();
+    }
+    void UpdateBadge() {
+        if (!compact_) return;
+        using M = Badge::Mode;
+        const QString& s = state_name_;
+        M m;
+        if (s == "connecting") m = M::Connecting;
+        else if (!session_) m = M::Off;
+        else if (s == "disconnected" || !session_->Connected()) m = M::Connecting;  // reconnecting
+        else if (s == "paused") m = M::Paused;
+        else if (task_sent_ || confirm_id_ || s == "acting" || s == "waiting" || s == "thinking" || s == "confirming")
+            m = M::Working;
+        else if (mic_->isChecked()) m = M::Listening;
+        else m = M::Idle;
+        badge_->SetMode(m);
+    }
+    void OnPill() {
+        using M = Badge::Mode;
+        switch (badge_->GetMode()) {
+            case M::Off:  // Talk, not connected yet: connect and listen
+                Connect();
+                if (session_) mic_->setChecked(true);
+                break;
+            case M::Idle: mic_->setChecked(true); break;
+            case M::Listening: mic_->setChecked(false); break;
+            case M::Working:  // stop the task; stay connected (and listening)
+                task_sent_ = false;
+                if (session_) session_->Halt();
+                Log("stopped from the badge");
+                break;
+            case M::Paused:
+                if (session_) session_->Resume();
+                break;
+            default: break;
+        }
+        UpdateBadge();
+        ReleaseKeyboard();
+    }
+    void ShowMenu(QPoint at) {
+        auto* m = new QMenu(badge_.get());
+        m->setAttribute(Qt::WA_DeleteOnClose);
+        m->addAction("Type an instruction…", this, [this]() { ShowAsk(); });
+        m->addAction("Carry on", this, [this]() {
+             if (session_) session_->Resume();
+         })->setEnabled(session_ && state_name_ == "paused");
+        auto* watch = m->addAction("Watch only");
+        watch->setCheckable(true);
+        watch->setChecked(watch_->isChecked());
+        connect(watch, &QAction::toggled, watch_, &QCheckBox::setChecked);
+        m->addSeparator();
+        auto* adv = m->addAction("Advanced panel");
+        adv->setCheckable(true);
+        adv->setChecked(isVisible());
+        connect(adv, &QAction::toggled, this, [this](bool on) { SetAdvanced(on); });
+        m->addAction("Settings…", this, [this]() { OpenSettings(); });
+        m->addAction(session_ ? "Disconnect" : "Connect", this, [this]() {
+            session_ ? Disconnect() : Connect();
+            UpdateBadge();
+        });
+        m->addSeparator();
+        m->addAction("Quit Hyperdriver", qApp, &QCoreApplication::quit);
+        connect(m, &QMenu::aboutToHide, this, [this]() { ReleaseKeyboard(); });
+        m->popup(at - QPoint(m->sizeHint().width() / 2 - 30, 0));  // centred under the disc
+    }
+    void SetAdvanced(bool on) {
+        settings_.advanced = on;
+        settings_.Save();
+        if (!on) {
+            hide();
+            return;
+        }
+        if (!panel_placed_) PlacePanel();
+        else show();
+    }
+    int TopY() const { return badge_->PillBottom() + 9; }  // under the badge
+    void ShowAsk() {
+        if (!compact_) return;
+        ask_edit_->clear();
+        ask_->ShowAt(confirm_card_->isVisible() ? confirm_card_->Rect().bottom() + 4 : TopY());
+        ask_edit_->setFocus();
+        ask_idle_.start();
+        RelayoutTop();
+    }
+    void HideAsk() {
+        ask_idle_.stop();
+        if (!ask_->isVisible()) return;
+        ask_->hide();
+        RelayoutTop();
+        ReleaseKeyboard();
+    }
+    void ShowConfirmCard(const QString& what, const QString& why) {
+        if (!compact_) return;
+        HideAsk();
+        card_what_->setText("Allow the agent to " + what + "?");
+        card_why_->setText("Asking because: " + why);
+        confirm_card_->ShowAt(TopY());
+        RelayoutTop();
+    }
+    void HideConfirmCard() {
+        if (!compact_ || !confirm_card_->isVisible()) return;
+        confirm_card_->hide();
+        RelayoutTop();
+    }
+    // captions go under the badge and any card
+    void RelayoutTop() {
+        if (!compact_) {
+            ov_->SetCaptionTop(12);
+            return;
+        }
+        int y = TopY();
+        for (Card* c : {confirm_card_.get(), ask_.get()})
+            if (c->isVisible()) y = std::max(y, c->Rect().bottom() + 4);
+        ov_->SetCaptionTop(y);
+        PushMasks();
+    }
+    // a message for the user: in the log, and as a caption when the panel is hidden
+    void Notice(const QString& m) {
+        Log(m);
+        if (compact_ && !isVisible()) ov_->SetSay(m, true);
+    }
+
+    // The client's own UI is blanked from every frame (FR-C-26), and the agent may not click its buttons.
+    void PushMasks() {
         if (!session_) return;
+        std::vector<std::array<double, 4>> controls;
+        for (const QRect& r : {compact_ ? badge_->HitRect() : QRect(), compact_ ? ask_->Rect() : QRect(),
+                               compact_ ? confirm_card_->Rect() : QRect(), PanelRect()})
+            if (!r.isEmpty()) controls.push_back(Frac(r));
+        session_->SetControlRects(controls);
 #ifdef __APPLE__
         return;  // ScreenCaptureKit leaves this app's windows out of the frames: nothing to blank
 #endif
         auto m = ov_->Masks();
-        for (auto& r : Masks()) m.push_back(r);
+        if (LayerShell() || QGuiApplication::platformName() == "xcb") {  // where our windows' places are known
+            for (const QRect& r : {compact_ ? badge_->HitRect() : QRect(), compact_ ? ask_->Rect() : QRect(),
+                                   compact_ ? confirm_card_->Rect() : QRect(), PanelRect()})
+                if (!r.isEmpty()) m.push_back(Frac(r));
+        }
         session_->SetMasks(m);
     }
 
@@ -946,6 +1618,7 @@ private:
         Log(QString(approve ? "allowed: " : "denied: ") + confirm_what_->text());
         confirm_id_ = 0;
         confirm_box_->hide();
+        HideConfirmCard();
     }
 
     // Whether one of our windows has the keyboard. Also checked on every poll: on Wayland, when a dialog closes and no
@@ -971,6 +1644,7 @@ private:
                         : rtt < 0             ? ""
                                               : QString("  ·  %1 ms%2").arg(rtt, 0, 'f', 0).arg(rtt > 100 ? " (slow link)" : "");
             state_->setText(state_name_ + c);
+            UpdateBadge();
             PushMasks();
         }
     }
@@ -987,6 +1661,14 @@ private:
     bool ui_focused_ = false;
     bool kbd_ = false;
     QString state_name_ = "disconnected";  // the panel holds keyboard interactivity (layer shell)
+    bool compact_ = true, task_sent_ = false, panel_placed_ = false;
+    int hover_ = 0;
+    CaptionStyle style_;
+    std::unique_ptr<Badge> badge_;
+    std::unique_ptr<Card> ask_, confirm_card_;
+    QLineEdit* ask_edit_ = nullptr;
+    QLabel *card_what_ = nullptr, *card_why_ = nullptr;
+    QTimer ask_idle_, task_hold_;
     QLineEdit* text_;
     QPlainTextEdit* log_;
     QTimer poll_;
@@ -1043,7 +1725,9 @@ int main(int argc, char** argv) {
     }
     if (!ov) ov = std::make_unique<NoOverlay>();
     std::fprintf(stderr, "overlay: %s\n", overlay.toUtf8().constData());
-    Panel panel(ov.get());
+    // the compact UI (the badge) where our windows can sit on top at a known place; else the panel alone
+    const bool compact = overlay == "layer" || overlay == "x11" || overlay == "mac";
+    Panel panel(ov.get(), compact);
     panel.Place();
     QTimer::singleShot(300, &panel, [&panel]() { panel.CheckSetupAtStart(); });
     panel.AutoStart(connect_now, first, audio_file);
