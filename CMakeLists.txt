@@ -21,7 +21,8 @@ pkg_get_variable(WAYLAND_SCANNER wayland-scanner wayland_scanner)
 set(GEN ${CMAKE_BINARY_DIR}/protocols)
 file(MAKE_DIRECTORY ${GEN})
 set(PROTO_SRCS)
-foreach(p ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 ext-image-copy-capture-v1)
+foreach(p ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 ext-image-copy-capture-v1
+          wlr-foreign-toplevel-management-unstable-v1)
   set(xml ${CMAKE_SOURCE_DIR}/protocols/${p}.xml)
   add_custom_command(OUTPUT ${GEN}/${p}-client-protocol.h ${GEN}/${p}-protocol.c
     COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${GEN}/${p}-client-protocol.h
@@ -34,6 +35,8 @@ enable_language(C)
 add_library(hd_core STATIC
   src/net/quic.cpp
   src/capture/wayland_capture.cpp
+  src/capture/focus_watcher.cpp
+  src/session/action_policy.cpp
   src/media/frame_encoder.cpp
   src/input/uinput_sink.cpp
   src/input/evdev_monitor.cpp
@@ -48,6 +51,12 @@ add_executable(hyperdriver-cli src/app/cli.cpp)
 target_link_libraries(hyperdriver-cli PRIVATE hd_core)
 
 # test tools: a stand-in user (override / kill) and fault injection (stuck inputs)
+add_executable(click_at tools/click_at.cpp)
+target_link_libraries(click_at PRIVATE hd_core)
+add_executable(focus_probe tools/focus_probe.cpp)
+target_link_libraries(focus_probe PRIVATE hd_core)
+add_executable(policy_check tools/policy_check.cpp)
+target_link_libraries(policy_check PRIVATE hd_core)
 add_executable(fake_user tools/fake_user.cpp)
 add_executable(crash_press tools/crash_press.cpp)
 target_link_libraries(crash_press PRIVATE hd_core)

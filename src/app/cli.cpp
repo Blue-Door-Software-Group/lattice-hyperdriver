@@ -3,6 +3,11 @@
 //
 //   hyperdriver-cli --server HOST [--port 47800] --pin SHA256HEX --token TOKEN [--output HDMI-A-2]
 //                   [--text "first instruction"] [--seconds N] [--auto-resume 3]
+//                   [--confirm type,send,delete,shortcut,all] [--deny-window SUBSTRING]... [--max-actions-per-s 10]
+//                   [--max-type-chars 400] [--max-drag 1.0] [--answer ask|approve|deny] [--answer-delay 1]
+// Confirmations (an action waiting for approval) are answered on stdin with "y" or "n" (--answer ask, the default),
+// or automatically after --answer-delay seconds (tests).
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -17,6 +22,8 @@ int main(int argc, char** argv) {
     std::string first, audio_file;
     double seconds = 0, audio_delay = 2;
     bool mic = false;
+    std::string answer_mode = "ask";
+    double answer_delay = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
@@ -31,6 +38,19 @@ int main(int argc, char** argv) {
         else if (a == "--mic") mic = true;
         else if (a == "--audio-file") audio_file = next();
         else if (a == "--audio-delay") audio_delay = std::stod(next());
+        else if (a == "--confirm") {
+            const std::string v = next();
+            for (size_t b = 0; b <= v.size();) {
+                const size_t e = std::min(v.find(',', b), v.size());
+                if (e > b) o.policy.confirm.insert(v.substr(b, e - b));
+                b = e + 1;
+            }
+        } else if (a == "--deny-window") o.policy.deny_windows.push_back(next());
+        else if (a == "--max-actions-per-s") o.policy.max_actions_per_s = std::stod(next());
+        else if (a == "--max-type-chars") o.policy.max_type_chars = std::stoul(next());
+        else if (a == "--max-drag") o.policy.max_drag = std::stod(next());
+        else if (a == "--answer") answer_mode = next();
+        else if (a == "--answer-delay") answer_delay = std::stod(next());
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
@@ -50,11 +70,32 @@ int main(int argc, char** argv) {
     s.on_say = [&](const std::string& t, bool done) {
         if (done) std::printf("[%7.3f] say: %s\n", stamp(), t.c_str()), std::fflush(stdout);
     };
+    std::atomic<uint64_t> asking{0};  // the open confirmation's id (0: none)
+    s.on_confirm = [&](uint64_t id, const std::string& what, const std::string& reason, bool open) {
+        if (!open) {
+            asking = 0;
+            std::printf("[%7.3f] confirmation %llu closed%s\n", stamp(), static_cast<unsigned long long>(id),
+                        reason.empty() ? " (approved)" : (" (" + reason + ")").c_str());
+            std::fflush(stdout);
+            return;
+        }
+        asking = id;
+        std::printf("[%7.3f] CONFIRM %llu: %s? (%s)%s\n", stamp(), static_cast<unsigned long long>(id), what.c_str(),
+                    reason.c_str(), answer_mode == "ask" ? " [y/n]" : "");
+        std::fflush(stdout);
+        if (answer_mode != "ask")
+            std::thread([&s, id, answer_delay, approve = answer_mode == "approve"]() {
+                std::this_thread::sleep_for(std::chrono::duration<double>(answer_delay));
+                s.Confirm(id, approve);
+            }).detach();
+    };
     std::string err;
     if (!s.Start(&err)) {
         std::fprintf(stderr, "start: %s\n", err.c_str());
         return 1;
     }
+    if (!o.policy.deny_windows.empty() && !s.FocusKnown())
+        std::fprintf(stderr, "warning: this compositor does not say which window has focus; --deny-window is not enforced\n");
     if (!first.empty()) s.SendText(first);
     if (mic && !s.StartMic("", &err)) std::fprintf(stderr, "microphone: %s\n", err.c_str());
     std::thread audio_starter;
@@ -68,8 +109,10 @@ int main(int argc, char** argv) {
     std::atomic<bool> done{false};
     std::thread in([&]() {
         std::string line;
-        while (!done && std::getline(std::cin, line))
-            if (!line.empty()) s.SendText(line);
+        while (!done && std::getline(std::cin, line)) {
+            if (asking && (line == "y" || line == "n")) s.Confirm(asking, line == "y");
+            else if (!line.empty()) s.SendText(line);
+        }
     });
     in.detach();
     const auto t_end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds > 0 ? seconds : 1e9);

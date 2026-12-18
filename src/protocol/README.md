@@ -1,7 +1,5 @@
 # Hyperdriver protocol, version 1
 
-Pinned copy of Lattice `include/lattice/live/protocol` (Lattice branch hd/06-voice); update both together.
-
 Between the Hyperdriver Client (the controlled computer) and `lattice_hyperdriver` (the backend). Design: ADR 0001
 D10. Header-only C++ helpers: `protocol.h`.
 
@@ -53,7 +51,8 @@ Client to backend:
 |---|---|---|
 | `hello` | `protocol` (1), `token`, `screen` {`width`, `height`}, `tier` ("fast" / "standard"), `client` (name/version) | first message |
 | `text` | `text`, `t_us` | typed (or recognised) user words |
-| `report` | `id`, `status` ("executed" / "dropped" / "refused"), `t_us`, `reason` | what happened to an action |
+| `report` | `id`, `status` ("executed" / "dropped" / "refused" / "held"), `t_us`, `reason` | what happened to an action or a pending action; "held" is interim: the client is asking the user first (its own confirm-before-act categories) and sends the final report later |
+| `focus` | `sensitive` (bool) | a sensitive field (e.g. a password box) has or lost focus; typing while it is set is held |
 | `user` | `state` ("override_start" / "override_end" / "pause" / "resume" / "kill") | the user took or returned control |
 | `ping` | `t_us` | clock sync |
 | `bye` | | end of session |
@@ -64,11 +63,15 @@ Backend to client:
 |---|---|---|
 | `welcome` | `protocol`, `width`, `height` (frame size to send), `fps` (capture rate), `grid` (1000: coordinates are 0-999 of the frame) | session accepted |
 | `action` | `id`, `name` (Qwen computer_use action), `params` {`coordinate`: [x, y] on the 0-999 grid, `text`, `keys`, `pixels`, `time`, `status`} | execute now, then `report` |
+| `pending` | `id`, `name`, `params`, `reason` | an action held for confirmation (ADR D9): show it with the reason; execute it only if the user approves, then `report` it ("executed", or "refused" with reason "the user declined") |
 | `say` | `text`, `done` | narration / question for the overlay; streamed (done: final text) |
 | `transcript` | `text`, `final` | what speech recognition heard so far (final: the utterance ended and went to the agent) |
-| `status` | `state` ("watching" / "thinking" / "acting" / "paused" / "stopped"), `detail` | agent state |
+| `status` | `state` ("watching" / "thinking" / "acting" / "confirming" / "paused" / "stopped"), `detail` | agent state |
 | `pong` | `t_us` (the ping's), `server_us` | clock sync |
 | `error` | `message` | fatal for the session |
 
-Action ids increase per session; the client executes each id at most once. Coordinates map to pixels as
+Action ids increase per session (`action` and `pending` share them); the client executes each id at most once.
+While an action is waiting for confirmation the agent does not act, and the actions it generated after the held
+one are sent only once the held one is approved (dropped otherwise). Every `pending` gets exactly one final
+`report`, including when the client stops, pauses for a kill, or disconnects. Coordinates map to pixels as
 `x * width / 1000`, `y * height / 1000` of the captured target.
