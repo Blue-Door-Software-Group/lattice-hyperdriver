@@ -14,6 +14,7 @@
 #include "audio/mic_level.h"
 #include "capture/focus_watcher.h"
 #include "capture/screen_source.h"
+#include "input/focused_field.h"
 #include "input/input_monitor.h"
 #include "input/input_sink.h"
 #include "media/frame_encoder.h"
@@ -34,6 +35,7 @@ struct ClientSession::Impl {
     std::unique_ptr<capture::ScreenSource> cap;
     input::InputSink sink;
     input::InputMonitor mon;
+    input::FocusedField field;  // what has the keyboard focus, told with each type result
     std::unique_ptr<media::FrameEncoder> enc;
     int W = 0, H = 0;
     double fps = 10;
@@ -278,7 +280,11 @@ struct ClientSession::Impl {
             sink.Up(0);
         } else if (name == "type") {
             const std::string skipped = sink.Type(p.value("text", ""));
-            if (!skipped.empty()) *reason = "characters without a key: " + skipped;
+            // where the typing went (the model cannot always tell a name field from a search field by looking)
+            const std::string into = field.Describe();
+            if (!into.empty()) *reason = "typed into " + into;
+            else Log("focused field unknown: " + field.Status());
+            if (!skipped.empty()) *reason += std::string(reason->empty() ? "" : "; ") + "characters without a key: " + skipped;
         } else if (name == "key") {
             std::vector<std::string> keys;
             const auto k = p.value("keys", json::array());
@@ -601,6 +607,7 @@ bool ClientSession::Start(std::string* err) {
     I.policy.Set(I.o.policy);
     {
         std::string ferr;
+        I.field.Start();
         if (!I.focus.Start(&ferr)) {
             if (!I.o.policy.deny_windows.empty()) I.Log("window deny list not enforced: " + ferr);
         }

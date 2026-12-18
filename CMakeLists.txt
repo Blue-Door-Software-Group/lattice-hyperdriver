@@ -70,6 +70,7 @@ if(HD_LINUX)
     src/session/environment_linux.cpp
     src/input/input_sink_linux.cpp
     src/input/input_monitor_linux.cpp
+    src/input/focused_field_linux.cpp
     src/audio/audio_pipewire.cpp
     src/audio/mic_volume_linux.cpp
     ${PROTO_SRCS})
@@ -78,7 +79,7 @@ if(HD_LINUX)
 endif()
 if(HD_MAC)
   set(HD_MAC_SRCS src/capture/screen_source_mac.mm src/session/environment_mac.mm src/session/setup_check_mac.mm
-                  src/input/input_sink_mac.mm src/input/input_monitor_mac.mm src/audio/audio_mac.mm
+                  src/input/input_sink_mac.mm src/input/input_monitor_mac.mm src/input/focused_field_mac.mm src/audio/audio_mac.mm
                   src/audio/mic_volume_mac.mm src/capture/focus_watcher_mac.mm)
   target_sources(hd_core PRIVATE ${HD_MAC_SRCS})
   set_source_files_properties(${HD_MAC_SRCS} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

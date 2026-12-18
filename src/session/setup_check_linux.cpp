@@ -104,6 +104,15 @@ std::vector<SetupItem> CheckSetup(bool check_capture) {
         if (!pw) it.fix = "voice needs PipeWire (standard on Ubuntu 22.10 and later); typing works without it";
         out.push_back(it);
     }
+    {  // the accessibility bus (optional): tells the agent which field its typing went into
+        SetupItem it{"Accessibility bus (AT-SPI)"};
+        it.required = false;
+        it.ok = std::filesystem::exists("/usr/share/dbus-1/services/org.a11y.Bus.service");
+        it.detail = it.ok ? "installed" : "not installed";
+        if (!it.ok)
+            it.fix = "sudo apt install at-spi2-core, then log out and in (lets the agent see which field it typed into)";
+        out.push_back(it);
+    }
     return out;
 }
 
