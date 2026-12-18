@@ -57,7 +57,8 @@ add_library(hd_core STATIC
   src/media/frame_encoder.cpp
   src/session/client_session.cpp
   src/audio/audio_source.cpp
-  src/audio/mic_level.cpp)
+  src/audio/mic_level.cpp
+  src/audio/voice_gate.cpp)
 target_include_directories(hd_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(hd_core PUBLIC PkgConfig::SSL PkgConfig::TURBOJPEG nlohmann_json::nlohmann_json Threads::Threads)
 # platform back ends (ADR 0001 D12): Linux here; macOS per docs/mac-client.md
@@ -96,6 +97,8 @@ add_executable(policy_check tools/policy_check.cpp)
 target_link_libraries(policy_check PRIVATE hd_core)
 add_executable(mic_level_check tools/mic_level_check.cpp)
 target_link_libraries(mic_level_check PRIVATE hd_core)
+add_executable(voice_gate_check tools/voice_gate_check.cpp)
+target_link_libraries(voice_gate_check PRIVATE hd_core)
 add_executable(capture_probe tools/capture_probe.cpp)
 target_link_libraries(capture_probe PRIVATE hd_core)
 

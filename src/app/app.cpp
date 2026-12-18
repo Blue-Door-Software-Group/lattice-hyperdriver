@@ -575,7 +575,8 @@ public:
         watch_ = new QCheckBox("Watch only");
         mic_ = new QPushButton("Mic");
         mic_->setCheckable(true);
-        mic_->setToolTip("Speak to the agent (speech is transcribed by the backend)");
+        mic_->setToolTip("Listen until clicked again: just talk, while the agent works or waits (only speech is sent, "
+                         "a pause ends a sentence). To talk only while holding a key, use push to talk.");
         // only the instruction field takes keyboard focus: keys the agent sends can never press a panel button
         for (QWidget* w : std::initializer_list<QWidget*>{send, carry_, stop, watch_, mic_}) w->setFocusPolicy(Qt::NoFocus);
         ctl->addWidget(mic_);
@@ -653,11 +654,12 @@ public:
                 return;
             }
             std::string err;
-            if (on && !session_->StartMic("", &err)) {
+            // Mic: listen until clicked again (only speech is sent; a pause ends a sentence)
+            if (on && !session_->StartListening(&err)) {
                 Log("microphone: " + QString::fromStdString(err));
                 mic_->setChecked(false);
             } else if (!on) {
-                session_->StopMic();
+                session_->StopMic();  // also stops listening
             }
         });
         connect(watch_, &QCheckBox::toggled, this, [this](bool on) {
@@ -902,7 +904,9 @@ private:
     }
 
     QString HintText() const {
-        QString t = settings_.ptt_key.isEmpty() ? "" : "Hold " + PttLabel(settings_.ptt_key) + " to talk. ";
+        QString t = settings_.ptt_key.isEmpty() ? "Click Mic to talk (until you click it again). "
+                                                : "Click Mic to talk until you click it again, or hold " +
+                                                      PttLabel(settings_.ptt_key) + " to talk. ";
         t += "Using the mouse or keyboard pauses the agent; ";
         t += settings_.auto_resume_s > 0 ? QString("it carries on when you stop for %1 s").arg(settings_.auto_resume_s)
                                          : QString("Carry on hands it back");
