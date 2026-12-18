@@ -40,6 +40,9 @@
 #include <LayerShellQt/Window>
 #endif
 
+#ifdef __APPLE__
+#include "app/mac_focus.h"
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -879,7 +882,14 @@ private:
         (void)take;
 #endif
     }
-    void ReleaseKeyboard() { SetKeyboard(false); }
+    void ReleaseKeyboard() {
+        SetKeyboard(false);
+#ifdef __APPLE__
+        // the panel is an ordinary window here: step back so the app the user was in has the keyboard again (the
+        // agent is held while one of our windows has it)
+        hd::mac::YieldKeyboardFocus();
+#endif
+    }
 
     QString HintText() const {
         QString t = settings_.ptt_key.isEmpty() ? "" : "Hold " + PttLabel(settings_.ptt_key) + " to talk. ";

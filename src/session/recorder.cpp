@@ -11,7 +11,12 @@ namespace fs = std::filesystem;
 std::string Recorder::DefaultRoot() {
     const char* d = std::getenv("XDG_DATA_HOME");
     const char* h = std::getenv("HOME");
+#ifdef __APPLE__
+    (void)d;
+    const std::string base = std::string(h ? h : ".") + "/Library/Application Support";
+#else
     const std::string base = d && *d ? std::string(d) : std::string(h ? h : ".") + "/.local/share";
+#endif
     return base + "/lattice-hyperdriver/recordings";
 }
 

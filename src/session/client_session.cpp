@@ -521,7 +521,9 @@ bool ClientSession::Start(std::string* err) {
         std::string used;
         I.cap = capture::OpenScreenSource(I.o.capture, I.o.output, dir + "/portal-restore-token", &used, err);
         if (!I.cap) return false;
-        I.Log("screen capture: " + std::string(used == "portal" ? "desktop portal (ScreenCast)" : "compositor (ext-image-copy-capture)"));
+        I.Log("screen capture: " + std::string(used == "portal" ? "desktop portal (ScreenCast)"
+                                              : used == "sck"  ? "ScreenCaptureKit"
+                                                               : "compositor (ext-image-copy-capture)"));
     }
     if (!I.sink.Open(err)) return false;
     I.mon.on_input = [&I](Clock::time_point now, input::InputMonitor::Kind k) {

@@ -120,6 +120,8 @@ if(Qt6_FOUND)
     add_executable(hyperdriver src/app/app.cpp)
     target_link_libraries(hyperdriver PRIVATE hd_core Qt6::Widgets)
     if(HD_MAC)  # an app bundle: macOS ties the privacy permissions to it (signed in place, see docs/mac-client.md)
+      target_sources(hyperdriver PRIVATE src/app/mac_focus.mm)
+      set_source_files_properties(src/app/mac_focus.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
       set_target_properties(hyperdriver PROPERTIES MACOSX_BUNDLE ON OUTPUT_NAME hyperdriver
                             MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/packaging/macos/Info.plist.in)
       add_custom_command(TARGET hyperdriver POST_BUILD
