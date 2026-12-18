@@ -651,11 +651,7 @@ public:
             Log(on ? "watch only: the agent will not act" : "the agent may act");
         });
         // the agent's keys must never reach this app: tell the session whenever one of our windows has the keyboard
-        connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow* w) {
-            ui_focused_ = w != nullptr;
-            std::fprintf(stderr, "keyboard focus: %s\n", w ? w->title().toUtf8().constData() : "(not ours)");
-            if (session_) session_->SetUiFocused(ui_focused_);
-        });
+        connect(qApp, &QGuiApplication::focusWindowChanged, this, [this](QWindow*) { UpdateUiFocus(); });
         poll_.setInterval(200);
         connect(&poll_, &QTimer::timeout, this, [this]() { Poll(); });
         poll_.start();
@@ -910,7 +906,19 @@ private:
         confirm_box_->hide();
     }
 
+    // Whether one of our windows has the keyboard. Also checked on every poll: on Wayland, when a dialog closes and no
+    // window of ours takes the keyboard, Qt may not report the change, and the agent would stay held.
+    void UpdateUiFocus() {
+        QWindow* w = QGuiApplication::focusWindow();
+        const bool f = w && w->isVisible() && QGuiApplication::applicationState() == Qt::ApplicationActive;
+        if (f == ui_focused_) return;
+        ui_focused_ = f;
+        std::fprintf(stderr, "keyboard focus: %s\n", f ? w->title().toUtf8().constData() : "(not ours)");
+        if (session_) session_->SetUiFocused(ui_focused_);
+    }
+
     void Poll() {
+        UpdateUiFocus();
         if (session_ && !session_->Running()) {
             Log("session ended");
             Disconnect();

@@ -698,6 +698,9 @@ void ClientSession::SetUiFocused(bool f) {
     // the user is in the client's own UI: the agent pauses as for an override (unless one is already going on)
     if (I.suspended) return;
     I.ep->Send(json{{"type", "user"}, {"state", f ? "override_start" : "override_end"}}.dump());
+    // say so: otherwise the panel reads "watching" while the agent is held
+    I.Log(f ? "the agent waits while a Hyperdriver window has the keyboard" : "the agent has control again");
+    I.Status(f ? "paused" : "watching");
 }
 
 double ClientSession::RttMs() const { return impl_->rtt_ms.load(); }
