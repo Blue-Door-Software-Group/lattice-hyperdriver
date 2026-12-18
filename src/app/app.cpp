@@ -38,6 +38,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <csignal>
 #include <cstdio>
 #include <memory>
@@ -62,6 +64,22 @@ struct Settings {
     QStringList confirm{"send", "delete"}, deny_windows;
     double max_actions_per_s = 10;
     int max_type_chars = 400;
+    // diagnostics recording (FR-C-70) and privacy masks (FR-C-25: "x y w h" in percent of the screen, ";"-separated)
+    bool record = true;
+    int retention_days = 7;
+    QString masks;
+    std::vector<std::array<double, 4>> Masks() const {
+        std::vector<std::array<double, 4>> out;
+        for (const auto& part : masks.split(';', Qt::SkipEmptyParts)) {
+            const auto v = part.simplified().split(' ', Qt::SkipEmptyParts);
+            if (v.size() != 4) continue;
+            std::array<double, 4> m{};
+            bool ok = true;
+            for (int i = 0; i < 4; ++i) m[i] = std::clamp(v[i].toDouble(&ok) / 100.0, 0.0, 1.0);
+            if (ok) out.push_back(m);
+        }
+        return out;
+    }
     hd::PolicyConfig Policy() const {
         hd::PolicyConfig p;
         for (const auto& c : confirm) p.confirm.insert(c.toStdString());
@@ -91,6 +109,9 @@ struct Settings {
         for (const auto& v : o.value("deny_windows").toArray()) deny_windows << v.toString();
         max_actions_per_s = o.value("max_actions_per_s").toDouble(max_actions_per_s);
         max_type_chars = o.value("max_type_chars").toInt(max_type_chars);
+        record = o.value("record").toBool(record);
+        retention_days = o.value("retention_days").toInt(retention_days);
+        masks = o.value("privacy_masks").toString();
     }
     void Save() const {
         QDir().mkpath(QFileInfo(Path()).absolutePath());
@@ -104,7 +125,10 @@ struct Settings {
                                           {"confirm", QJsonArray::fromStringList(confirm)},
                                           {"deny_windows", QJsonArray::fromStringList(deny_windows)},
                                           {"max_actions_per_s", max_actions_per_s},
-                                          {"max_type_chars", max_type_chars}})
+                                          {"max_type_chars", max_type_chars},
+                                          {"record", record},
+                                          {"retention_days", retention_days},
+                                          {"privacy_masks", masks}})
                     .toJson());
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);  // the token is a secret
     }
@@ -256,6 +280,21 @@ public:
         chars_->setRange(1, 10000);
         chars_->setValue(s->max_type_chars);
         f->addRow("Max characters per typing", chars_);
+        f->addRow(new QLabel("<b>Privacy</b>"));
+        masks_ = new QLineEdit(s->masks);
+        masks_->setPlaceholderText("e.g. 0 0 30 100; 70 0 30 10");
+        masks_->setToolTip("Screen regions blacked out before frames leave this computer or are recorded: x y width "
+                           "height in percent of the screen, several separated by ';'");
+        f->addRow("Privacy masks (%)", masks_);
+        record_ = new QCheckBox("Record sessions on this computer (frames and actions, for diagnostics)");
+        record_->setChecked(s->record);
+        f->addRow(record_);
+        keep_ = new QSpinBox();
+        keep_->setRange(0, 365);
+        keep_->setValue(s->retention_days);
+        keep_->setSpecialValueText("forever");
+        keep_->setSuffix(" days");
+        f->addRow("Keep recordings", keep_);
         auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         f->addRow(bb);
         connect(bb, &QDialogButtonBox::accepted, this, [this]() {
@@ -272,6 +311,9 @@ public:
                 if (!d.trimmed().isEmpty()) s_->deny_windows << d.trimmed();
             s_->max_actions_per_s = rate_->value();
             s_->max_type_chars = chars_->value();
+            s_->masks = masks_->text().trimmed();
+            s_->record = record_->isChecked();
+            s_->retention_days = keep_->value();
             s_->Save();
             accept();
         });
@@ -280,8 +322,9 @@ public:
 
 private:
     Settings* s_;
-    QLineEdit *host_, *pin_, *token_, *output_, *deny_;
-    QSpinBox *port_, *chars_;
+    QLineEdit *host_, *pin_, *token_, *output_, *deny_, *masks_;
+    QSpinBox *port_, *chars_, *keep_;
+    QCheckBox* record_;
     QDoubleSpinBox* rate_;
     std::vector<QCheckBox*> cats_;
 };
@@ -377,7 +420,7 @@ public:
         connect(gear, &QPushButton::clicked, this, [this]() {
             SettingsDialog(&settings_, this).exec();
             ReleaseKeyboard();
-            if (session_) session_->SetPolicy(settings_.Policy());
+            if (session_) session_->SetPolicy(settings_.Policy()), session_->SetPrivacyMasks(settings_.Masks());
         });
         connect(connect_, &QPushButton::clicked, this, [this]() { session_ ? Disconnect() : Connect(); });
         connect(send, &QPushButton::clicked, this, [this]() { Send(); });
@@ -486,6 +529,9 @@ private:
         o.auto_resume_s = 0;  // the user hands control back with "Carry on"
         o.client_name = "hyperdriver-app";
         o.policy = settings_.Policy();
+        o.record = settings_.record;
+        o.record_retention_days = settings_.retention_days;
+        o.privacy_masks = settings_.Masks();
         session_ = std::make_unique<hd::ClientSession>(o);
         auto* self = this;
         session_->on_log = [self](const std::string& m) {

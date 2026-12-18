@@ -5,6 +5,8 @@
 //                   [--text "first instruction"] [--seconds N] [--auto-resume 3]
 //                   [--confirm type,send,delete,shortcut,all] [--deny-window SUBSTRING]... [--max-actions-per-s 10]
 //                   [--max-type-chars 400] [--max-drag 1.0] [--answer ask|approve|deny] [--answer-delay 1]
+//                   [--no-record] [--record-dir DIR] [--retention-days 7] [--mask X,Y,W,H]...
+// --mask: a privacy mask, fractions of the screen (0..1), blacked out before frames are sent or recorded.
 // Confirmations (an action waiting for approval) are answered on stdin with "y" or "n" (--answer ask, the default),
 // or automatically after --answer-delay seconds (tests).
 #include <algorithm>
@@ -50,6 +52,17 @@ int main(int argc, char** argv) {
         else if (a == "--max-type-chars") o.policy.max_type_chars = std::stoul(next());
         else if (a == "--max-drag") o.policy.max_drag = std::stod(next());
         else if (a == "--answer") answer_mode = next();
+        else if (a == "--no-record") o.record = false;
+        else if (a == "--record-dir") o.record_root = next();
+        else if (a == "--retention-days") o.record_retention_days = std::stod(next());
+        else if (a == "--mask") {
+            std::array<double, 4> m{};
+            if (std::sscanf(next().c_str(), "%lf,%lf,%lf,%lf", &m[0], &m[1], &m[2], &m[3]) != 4) {
+                std::fprintf(stderr, "--mask wants X,Y,W,H (fractions)\n");
+                return 2;
+            }
+            o.privacy_masks.push_back(m);
+        }
         else if (a == "--answer-delay") answer_delay = std::stod(next());
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
