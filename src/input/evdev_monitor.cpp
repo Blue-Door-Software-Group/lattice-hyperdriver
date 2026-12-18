@@ -104,6 +104,10 @@ void EvdevMonitor::Loop() {
             for (ssize_t i = 0; i < n / static_cast<ssize_t>(sizeof(input_event)); ++i) {
                 const auto& e = ev[i];
                 if (e.type == EV_SYN || e.type == EV_MSC) continue;
+                if (e.type == EV_KEY && e.code == ptt_code_.load()) {  // push-to-talk: not an override
+                    if (e.value != 2 && on_ptt) on_ptt(e.value == 1);
+                    continue;
+                }
                 const auto now = Clock::now();
                 last_ = now.time_since_epoch().count();
                 if (on_input) on_input(now);
@@ -117,6 +121,16 @@ void EvdevMonitor::Loop() {
     for (auto& [path, fd] : open_fds)
         if (fd >= 0) close(fd);
     if (ino >= 0) close(ino);
+}
+
+int EvdevMonitor::KeyCode(const std::string& name) {
+    static const std::pair<const char*, int> kKeys[] = {
+        {"rightctrl", KEY_RIGHTCTRL}, {"rightalt", KEY_RIGHTALT}, {"f9", KEY_F9},       {"f10", KEY_F10},
+        {"f11", KEY_F11},             {"f12", KEY_F12},           {"scrolllock", KEY_SCROLLLOCK},
+        {"pause", KEY_PAUSE},         {"menu", KEY_COMPOSE}};
+    for (const auto& [n, c] : kKeys)
+        if (name == n) return c;
+    return -1;
 }
 
 }  // namespace hd::input

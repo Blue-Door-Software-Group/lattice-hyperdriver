@@ -498,6 +498,25 @@ bool ClientSession::Start(std::string* err) {
         I.Log("Escape twice: stopped");
         I.Status("stopped");
     };
+    if (!I.o.ptt_key.empty()) {
+        const int code = input::EvdevMonitor::KeyCode(I.o.ptt_key);
+        if (code < 0) {
+            *err = "unknown push-to-talk key " + I.o.ptt_key;
+            return false;
+        }
+        I.mon.SetPushToTalkKey(code);
+        I.mon.on_ptt = [&I, this](bool down) {  // monitor thread
+            std::string e;
+            if (down) {
+                if (!StartMic("", &e)) I.Log("microphone: " + e);
+                I.rec.Event(I.Us(), "ptt", {{"down", true}});
+            } else {
+                StopMic();
+                I.rec.Event(I.Us(), "ptt", {{"down", false}});
+            }
+            if (on_ptt) on_ptt(down);
+        };
+    }
     if (!I.mon.Start(err)) return false;
     I.policy.Set(I.o.policy);
     {

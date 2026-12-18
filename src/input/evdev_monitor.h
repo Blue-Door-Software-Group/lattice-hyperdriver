@@ -17,6 +17,11 @@ public:
     using Clock = std::chrono::steady_clock;
     std::function<void(Clock::time_point)> on_input;  // any physical key / button / motion / wheel
     std::function<void()> on_kill;                     // Escape, Escape
+    // push-to-talk (FR-C-31): this key held = talking; it is not counted as the user taking control
+    std::function<void(bool down)> on_ptt;
+    void SetPushToTalkKey(int code) { ptt_code_ = code; }  // evdev key code, -1: none
+    static int KeyCode(const std::string& name);           // "rightctrl", "rightalt", "f9".."f12", "scrolllock",
+                                                           // "pause", "menu"; -1 if unknown
     ~EvdevMonitor();
     bool Start(std::string* err);
     void Stop();
@@ -27,6 +32,7 @@ private:
     std::thread th_;
     std::atomic<bool> stop_{false};
     std::atomic<Clock::rep> last_{0};
+    std::atomic<int> ptt_code_{-1};
 };
 
 }  // namespace hd::input
