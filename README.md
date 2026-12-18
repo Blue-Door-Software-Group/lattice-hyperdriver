@@ -10,6 +10,9 @@ Status: R2 (client), R3 (voice) and R4 safety rules built; see the open pull req
   wlroots compositors (labwc, sway) and KDE both are layer-shell surfaces, and they are blanked out of the frames the
   agent sees. Settings (backend host, certificate fingerprint, token, screen) live in
   `~/.config/lattice-hyperdriver/client.json`.
+- Overlay (`--overlay auto|layer|x11|helper|none`): a layer-shell surface on wlroots compositors and KDE; an X11
+  override-redirect window in an X11 session; on GNOME Wayland (no layer-shell) a helper process, this same binary
+  on Qt's xcb backend under XWayland; with none of these, the panel alone.
 - `hyperdriver-cli`: the same client without UI (stdin lines are instructions; `--mic` streams the microphone,
   `--audio-file F.wav` plays a 16 kHz mono WAV as the microphone for tests).
 - Voice: the **Mic** button streams the default PipeWire microphone (16 kHz mono) to the backend, which transcribes
