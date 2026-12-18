@@ -510,6 +510,7 @@ private:
     }
     void SetState(const QString& s) {
         std::fprintf(stderr, "state: %s\n", s.toUtf8().constData());
+        state_name_ = s;
         state_->setText(s);
         ov_->SetState(s);
         carry_->setEnabled(s == "paused");
@@ -600,8 +601,8 @@ private:
         if (t.isEmpty()) return;
         if (!session_) Connect();
         if (!session_) return;
-        session_->Resume();  // typing the instruction was the user's own input; sending it hands control back
         session_->SendText(t.toStdString());
+        session_->Resume();  // typing the instruction was the user's own input; sending it hands control back
         Log("you: " + t);
         text_->clear();
         ReleaseKeyboard();
@@ -651,7 +652,12 @@ private:
             Log("session ended");
             Disconnect();
         }
-        if (session_) {
+        if (session_) {  // FR-C-12: connection quality next to the state
+            const double rtt = session_->RttMs();
+            QString c = !session_->Connected() ? "  ·  reconnecting…"
+                        : rtt < 0             ? ""
+                                              : QString("  ·  %1 ms%2").arg(rtt, 0, 'f', 0).arg(rtt > 100 ? " (slow link)" : "");
+            state_->setText(state_name_ + c);
             auto m = ov_->Masks();
             for (auto& r : Masks()) m.push_back(r);
             session_->SetMasks(m);
@@ -668,7 +674,8 @@ private:
     QLabel *confirm_what_, *confirm_why_;
     uint64_t confirm_id_ = 0;
     bool ui_focused_ = false;
-    bool kbd_ = false;  // the panel holds keyboard interactivity (layer shell)
+    bool kbd_ = false;
+    QString state_name_ = "disconnected";  // the panel holds keyboard interactivity (layer shell)
     QLineEdit* text_;
     QPlainTextEdit* log_;
     QTimer poll_;

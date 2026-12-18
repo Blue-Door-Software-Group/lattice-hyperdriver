@@ -45,6 +45,9 @@ public:
     bool TakeFrame(std::vector<uint8_t>* bytes); // newest complete frame since the last take, if any
     void Wait(int timeout_ms);                   // until input arrives or the timeout passes
     void CloseConnection();                      // server: end the current connection (ready for the next client)
+    // client: after a lost connection, dial again every 2 s (Generation() + 1 on success; nothing queued while
+    // disconnected is sent). Off by default; CloseConnection() still ends the client for good.
+    void SetRedial(bool on);
     [[nodiscard]] bool Connected() const { return connected_.load(); }
     [[nodiscard]] uint64_t Generation() const { return generation_.load(); }  // +1 per (re)connection
     [[nodiscard]] std::string LastError() const;

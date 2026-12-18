@@ -165,7 +165,31 @@ struct Endpoint::Impl {
     SSL* conn = nullptr;
     SSL* control = nullptr;
     std::string pin;
+    // client: where to (re)dial; with redial on, a lost connection is dialled again every 2 s by the loop thread
+    std::string host;
+    uint16_t port = 0;
+    std::atomic<bool> redial{false};
+    std::chrono::steady_clock::time_point next_dial{};
     std::thread th;
+    bool Dial(std::string* err);
+    void CloseSocket() {
+        if (fd >= 0) close(fd);
+        fd = -1;
+    }
+    void Redial() {  // client loop: the connection is gone; try again when due
+        if (std::chrono::steady_clock::now() < next_dial) return;
+        std::string e;
+        if (Dial(&e)) {
+            std::lock_guard<std::mutex> g(mu);
+            out_lines.clear();  // anything queued while disconnected belongs to the old session
+            out_frames.clear();
+            audio_out.clear();
+            audio_open = audio_end_req = false;
+            cv.notify_all();
+        } else {
+            next_dial = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        }
+    }
     std::atomic<bool> stop{false}, close_req{false};
 
     std::mutex mu;
@@ -439,7 +463,7 @@ struct Endpoint::Impl {
                 in_lines.clear();
                 have_frame = false;
                 cv.notify_all();
-                if (!server) break;
+                if (!server) break;  // the client asked to close: no redial
                 continue;
             }
             if (conn) {
@@ -448,9 +472,18 @@ struct Endpoint::Impl {
                     DropConn();
                     std::lock_guard<std::mutex> g(mu);
                     cv.notify_all();
-                    if (!server) break;
+                    if (!server && !redial) break;
+                    if (!server) CloseSocket(), next_dial = std::chrono::steady_clock::now() + std::chrono::seconds(1);
                     continue;
                 }
+            }
+            if (!server && !conn) {  // client with redial on, between connections
+                Redial();
+                if (!conn) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait_for(lk, std::chrono::milliseconds(50));
+                }
+                continue;
             }
             if (moved) continue;
             // sleep until the socket, a local send, or the QUIC timer
@@ -523,23 +556,20 @@ std::unique_ptr<Endpoint> Endpoint::Server(uint16_t port, const Identity& id, st
     return e;
 }
 
-std::unique_ptr<Endpoint> Endpoint::Client(const std::string& host, uint16_t port, const std::string& pin,
-                                           std::string* err) {
-    std::unique_ptr<Endpoint> e(new Endpoint());
-    Impl& I = *e->impl_;
-    I.pin = pin;
-    I.efd = eventfd(0, EFD_NONBLOCK);
+bool Endpoint::Impl::Dial(std::string* err) {
+    Impl& I = *this;
     addrinfo hints{}, *res = nullptr;
     hints.ai_socktype = SOCK_DGRAM;
     if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) {
         *err = "cannot resolve " + host;
-        return nullptr;
+        return false;
     }
     I.fd = socket(res->ai_family, SOCK_DGRAM, 0);
     if (connect(I.fd, res->ai_addr, res->ai_addrlen) != 0) {
         freeaddrinfo(res);
         *err = std::string("connect: ") + std::strerror(errno);
-        return nullptr;
+        CloseSocket();
+        return false;
     }
     BIO_ADDR* peer = BIO_ADDR_new();
     if (res->ai_family == AF_INET) {
@@ -551,9 +581,11 @@ std::unique_ptr<Endpoint> Endpoint::Client(const std::string& host, uint16_t por
     }
     freeaddrinfo(res);
     fcntl(I.fd, F_SETFL, O_NONBLOCK);
-    I.ctx = SSL_CTX_new(OSSL_QUIC_client_method());
-    SSL_CTX_set_verify(I.ctx, SSL_VERIFY_PEER, nullptr);
-    SSL_CTX_set_cert_verify_callback(I.ctx, PinCheck, &I.pin);
+    if (!I.ctx) {
+        I.ctx = SSL_CTX_new(OSSL_QUIC_client_method());
+        SSL_CTX_set_verify(I.ctx, SSL_VERIFY_PEER, nullptr);
+        SSL_CTX_set_cert_verify_callback(I.ctx, PinCheck, &I.pin);
+    }
     I.conn = SSL_new(I.ctx);
     unsigned char alpn[64];
     alpn[0] = static_cast<unsigned char>(std::strlen(proto::kAlpn));
@@ -571,27 +603,47 @@ std::unique_ptr<Endpoint> Endpoint::Client(const std::string& host, uint16_t por
         const int ec = SSL_get_error(I.conn, r);
         if (ec != SSL_ERROR_WANT_READ && ec != SSL_ERROR_WANT_WRITE) {
             *err = "QUIC handshake: " + SslErrors();
-            return nullptr;
+            DropConn();
+            CloseSocket();
+            return false;
         }
         pollfd p{I.fd, POLLIN, 0};
         poll(&p, 1, 2);
         SSL_handle_events(I.conn);
-        if (i == 2499) {
-            *err = "QUIC handshake timed out";
-            return nullptr;
+        if (i == 2499 || stop) {
+            *err = stop ? "stopped" : "QUIC handshake timed out";
+            DropConn();
+            CloseSocket();
+            return false;
         }
     }
     SSL_set_default_stream_mode(I.conn, SSL_DEFAULT_STREAM_MODE_NONE);
     I.control = SSL_new_stream(I.conn, 0);
     if (!I.control) {
         *err = "control stream: " + SslErrors();
-        return nullptr;
+        DropConn();
+        CloseSocket();
+        return false;
     }
-    ++e->generation_;
-    e->connected_ = true;
+    ++self->generation_;
+    self->connected_ = true;
+    return true;
+}
+
+std::unique_ptr<Endpoint> Endpoint::Client(const std::string& host, uint16_t port, const std::string& pin,
+                                           std::string* err) {
+    std::unique_ptr<Endpoint> e(new Endpoint());
+    Impl& I = *e->impl_;
+    I.pin = pin;
+    I.host = host;
+    I.port = port;
+    I.efd = eventfd(0, EFD_NONBLOCK);
+    if (!I.Dial(err)) return nullptr;
     I.th = std::thread([&I]() { I.Loop(); });
     return e;
 }
+
+void Endpoint::SetRedial(bool on) { impl_->redial = on; }
 
 void Endpoint::Send(std::string line) {
     {
@@ -636,6 +688,7 @@ void Endpoint::Wait(int timeout_ms) {
 }
 
 void Endpoint::SendAudio(const int16_t* samples, size_t n) {
+    if (!connected_) return;  // no backlog of speech from while the connection was down
     {
         std::lock_guard<std::mutex> g(impl_->mu);
         const auto* b = reinterpret_cast<const uint8_t*>(samples);
