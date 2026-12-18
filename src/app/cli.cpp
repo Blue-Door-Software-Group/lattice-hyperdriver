@@ -7,12 +7,14 @@
 //                   [--max-type-chars 400] [--max-drag 1.0] [--answer ask|approve|deny] [--answer-delay 1]
 //                   [--no-record] [--record-dir DIR] [--retention-days 7] [--mask X,Y,W,H]...
 // --mask: a privacy mask, fractions of the screen (0..1), blacked out before frames are sent or recorded.
+// On stdin: an instruction, "c" (carry on after an override or a reconnect), or y / n for a confirmation.
 // Confirmations (an action waiting for approval) are answered on stdin with "y" or "n" (--answer ask, the default),
 // or automatically after --answer-delay seconds (tests).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -124,7 +126,8 @@ int main(int argc, char** argv) {
         std::string line;
         while (!done && std::getline(std::cin, line)) {
             if (asking && (line == "y" || line == "n")) s.Confirm(asking, line == "y");
-            else if (!line.empty()) s.SendText(line);
+            else if (line == "c" || line == "carry on") s.Resume();
+            else if (!line.empty()) s.SendText(line), s.Resume();
         }
     });
     in.detach();
@@ -138,5 +141,8 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(st.dropped.load()), st.last_scale_ms.load(), st.last_jpeg_ms.load(),
                 st.last_jpeg_kb.load(), st.last_capture_to_send_ms.load());
     s.Stop();
-    return 0;
+    // the stdin reader may be blocked in getline holding stdin's lock; exit() would wait for it while flushing
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(0);
 }

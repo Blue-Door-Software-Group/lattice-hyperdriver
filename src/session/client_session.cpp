@@ -38,6 +38,40 @@ struct ClientSession::Impl {
     std::atomic<bool> stop{false}, suspended{false}, killed{false}, watch_only{false}, ui_focused{false};
     // FR-C-27: the screen changed size; frames and input actions wait until the backend's new welcome
     std::atomic<bool> geometry_wait{false};
+    // FR-C-13: the connection dropped; the endpoint redials, and after it the agent waits for the user's say-so
+    std::atomic<bool> reconnect_hold{false};
+    std::atomic<double> rtt_ms{-1};
+    std::mutex text_mu;
+    std::string last_text;  // the user's last instruction, offered again after a reconnect
+    void SendHello() {
+        ep->Send(json{{"type", "hello"}, {"protocol", proto::kVersion}, {"token", o.token},
+                      {"screen", {{"width", cap.Width()}, {"height", cap.Height()}}}, {"tier", "fast"},
+                      {"client", o.client_name}}
+                     .dump());
+    }
+    void OnLost() {
+        {
+            std::lock_guard<std::mutex> g(exec_mu);
+            sink.ReleaseAll();  // nothing stays held while nobody can tell us to let go
+        }
+        suspended = true;
+        reconnect_hold = true;
+        if (open) {  // the question is moot: the backend that asked is gone
+            if (self->on_confirm) self->on_confirm(open->id, ActionPolicy::Describe(open->msg), "connection lost", false);
+            open.reset();
+            queued.clear();
+        }
+        rec.Event(Us(), "disconnected", json::object());
+        Log("connection to the backend lost: the agent stopped; reconnecting...");
+        Status("disconnected");
+    }
+    void OnReconnected() {
+        SendHello();
+        ep->Send(json{{"type", "user"}, {"state", "override_start"}}.dump());  // the backend waits with us
+        rec.Event(Us(), "reconnected", json::object());
+        Log("reconnected: the agent waits until you say carry on or give a new instruction");
+        Status("paused");
+    }
     std::atomic<int> new_w{0}, new_h{0};  // the frame size from that welcome (capture thread applies it)
     std::mutex mask_mu, mic_mu;
     std::unique_ptr<audio::AudioSource> mic;
@@ -75,13 +109,17 @@ struct ClientSession::Impl {
         std::vector<uint8_t> jpeg;
         int geo_seen = cap.GeometryGeneration();
         while (!stop) {
-            if (const int nw = new_w.exchange(0); nw > 0) {  // the backend acknowledged the new screen
-                W = nw;
-                H = new_h.load();
-                enc = std::make_unique<media::FrameEncoder>(W, H);
-                geometry_wait = false;
-                Log("backend acknowledged the new screen: frames " + std::to_string(W) + "x" + std::to_string(H));
-                Status("watching");
+            if (const int nw = new_w.exchange(0); nw > 0) {  // a welcome: after a screen change or a reconnect
+                const int nh = new_h.load();
+                if (nw != W || nh != H) {
+                    W = nw;
+                    H = nh;
+                    enc = std::make_unique<media::FrameEncoder>(W, H);
+                }
+                if (geometry_wait.exchange(false)) {
+                    Log("backend acknowledged the new screen: frames " + std::to_string(W) + "x" + std::to_string(H));
+                    if (!suspended) Status("watching");
+                }
             }
             const uint8_t* px = nullptr;
             int stride = 0;
@@ -107,6 +145,7 @@ struct ClientSession::Impl {
                 continue;
             }
             if (geometry_wait) continue;  // no frames at the old size, and none at the new one until acknowledged
+            if (!ep->Connected()) continue;  // nobody to send to
             const auto at = Clock::now();
             std::vector<std::array<double, 4>> m;
             {
@@ -348,8 +387,19 @@ struct ClientSession::Impl {
 
     void ControlLoop() {
         Clock::time_point last_ping = Clock::now();
+        bool was_connected = true;
+        uint64_t gen = ep->Generation();
         while (!stop) {
             ep->Wait(20);
+            if (!ep->Connected()) {
+                if (was_connected) was_connected = false, OnLost();
+                continue;
+            }
+            if (!was_connected || ep->Generation() != gen) {
+                was_connected = true;
+                gen = ep->Generation();
+                OnReconnected();
+            }
             // heartbeat (and clock sync): the backend lets a new connection replace this one only after it has been
             // silent for a few seconds, so a live session is never taken over and a crashed one is replaced quickly
             if (Clock::now() - last_ping > std::chrono::seconds(1)) {
@@ -358,11 +408,7 @@ struct ClientSession::Impl {
                               {"t_us", std::chrono::duration_cast<std::chrono::microseconds>(last_ping - t0).count()}}
                              .dump());
             }
-            if (!ep->Connected()) {
-                Log("connection lost");
-                stop = true;
-                break;
-            }
+
             std::string line;
             while (ep->PopLine(&line)) {
                 const auto j = json::parse(line, nullptr, false);
@@ -377,20 +423,25 @@ struct ClientSession::Impl {
                     if (self->on_transcript) self->on_transcript(j.value("text", ""), j.value("final", false));
                     if (j.value("final", false)) rec.Event(Us(), "heard", {{"text", j.value("text", "")}});
                 } else if (t == "status") {
-                    Status(j.value("state", ""));
+                    const std::string st = j.value("state", "");
+                    if (!suspended || st == "paused" || st == "stopped") Status(st);  // while we hold, we show paused
                     rec.Event(Us(), "status", {{"state", j.value("state", "")}, {"detail", j.value("detail", "")}});
                 } else if (t == "welcome") {  // after a geometry change: the frame size for the new screen
                     new_h = j.value("height", 0);
                     new_w = j.value("width", 0);
-                } else if (t == "pong") {
-                    // heartbeat reply
+                } else if (t == "pong") {  // heartbeat reply: round trip
+                    if (j.contains("t_us") && j["t_us"].is_number_integer()) {
+                        const double r = (Us() - j["t_us"].get<int64_t>()) / 1000.0;
+                        const double prev = rtt_ms.load();
+                        rtt_ms = prev < 0 ? r : 0.8 * prev + 0.2 * r;
+                    }
                 } else if (t == "error") {
                     Log("server error: " + j.value("message", std::string()));
                 }
             }
             PumpConfirm();
             // auto resume after an override once the user has been idle
-            if (suspended && !killed && !ui_focused && o.auto_resume_s > 0 &&
+            if (suspended && !killed && !ui_focused && !reconnect_hold && o.auto_resume_s > 0 &&
                 Clock::now() - mon.LastInput() > std::chrono::duration<double>(o.auto_resume_s)) {
                 suspended = false;
                 ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
@@ -440,10 +491,7 @@ bool ClientSession::Start(std::string* err) {
     }
     I.ep = net::Endpoint::Client(I.o.host, static_cast<uint16_t>(I.o.port), I.o.pin, err);
     if (!I.ep) return false;
-    I.ep->Send(json{{"type", "hello"}, {"protocol", proto::kVersion}, {"token", I.o.token},
-                    {"screen", {{"width", I.cap.Width()}, {"height", I.cap.Height()}}}, {"tier", "fast"},
-                    {"client", I.o.client_name}}
-                   .dump());
+    I.SendHello();
     for (int i = 0; i < 100 && !I.W; ++i) {
         I.ep->Wait(100);
         std::string line;
@@ -484,6 +532,7 @@ bool ClientSession::Start(std::string* err) {
           std::to_string(static_cast<int>(I.fps)) + " fps");
     running_ = true;
     I.cap_th = std::thread([&I]() { I.CaptureLoop(); });
+    I.ep->SetRedial(true);  // FR-C-13: a lost connection is dialled again; the session waits for the user after it
     I.ctl_th = std::thread([&I]() { I.ControlLoop(); });
     return true;
 }
@@ -529,6 +578,19 @@ bool ClientSession::MicOn() const {
 
 void ClientSession::Resume() {
     Impl& I = *impl_;
+    if (I.reconnect_hold.exchange(false) && I.ep && I.ep->Connected()) {  // "carry on" after a reconnect
+        std::string t;
+        {
+            std::lock_guard<std::mutex> g(I.text_mu);
+            t = I.last_text;
+        }
+        if (!t.empty()) {  // the backend session is new: give it the task again
+            I.rec.Event(I.Us(), "user_text", {{"text", t}, {"again", true}});
+            I.ep->Send(json{{"type", "text"},
+                            {"text", "(The connection was lost and restored; the screen may have changed.) " + t}}
+                           .dump());
+        }
+    }
     if (!I.suspended || I.killed) return;
     I.suspended = false;
     if (I.ep && !I.ui_focused) I.ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
@@ -564,6 +626,9 @@ void ClientSession::SetUiFocused(bool f) {
     I.ep->Send(json{{"type", "user"}, {"state", f ? "override_start" : "override_end"}}.dump());
 }
 
+double ClientSession::RttMs() const { return impl_->rtt_ms.load(); }
+bool ClientSession::Connected() const { return impl_->ep && impl_->ep->Connected(); }
+
 bool ClientSession::FocusKnown() const { return impl_->focus.Available(); }
 
 void ClientSession::SetPrivacyMasks(std::vector<std::array<double, 4>> m) {
@@ -575,6 +640,11 @@ void ClientSession::SetPrivacyMasks(std::vector<std::array<double, 4>> m) {
 std::string ClientSession::RecordingDir() const { return impl_->rec.IsOpen() ? impl_->rec.Dir() : ""; }
 
 void ClientSession::SendText(const std::string& text) {
+    {
+        std::lock_guard<std::mutex> g(impl_->text_mu);
+        impl_->last_text = text;
+    }
+    impl_->reconnect_hold = false;  // a new instruction is the say-so (and replaces the old task)
     impl_->rec.Event(impl_->Us(), "user_text", {{"text", text}});
     if (impl_->ep) impl_->ep->Send(json{{"type", "text"}, {"text", text}}.dump());
 }

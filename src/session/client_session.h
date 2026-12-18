@@ -73,6 +73,9 @@ public:
     void SetMasks(std::vector<std::array<double, 4>> masks);
     void SetPrivacyMasks(std::vector<std::array<double, 4>> masks);  // replaces ClientOptions::privacy_masks
     [[nodiscard]] std::string RecordingDir() const;  // "" when not recording
+    // FR-C-12: round trip to the backend from the heartbeat (ms; < 0 before the first pong), and whether connected
+    [[nodiscard]] double RttMs() const;
+    [[nodiscard]] bool Connected() const;
     // The user's answer to an on_confirm question. Answering also hands control back after an override (reaching
     // for Allow / Deny is the user's own input, not taking over).
     void Confirm(uint64_t id, bool approve);
