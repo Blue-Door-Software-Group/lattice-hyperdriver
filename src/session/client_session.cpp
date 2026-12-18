@@ -30,7 +30,9 @@ struct ClientSession::Impl {
     double fps = 10;
     Clock::time_point t0;
     std::thread cap_th, ctl_th;
-    std::atomic<bool> stop{false}, suspended{false}, killed{false};
+    std::atomic<bool> stop{false}, suspended{false}, killed{false}, watch_only{false};
+    std::mutex mask_mu;
+    std::vector<std::array<double, 4>> masks;
     std::mutex exec_mu;  // one action at a time; override waits for it
 
     void Log(const std::string& s) {
@@ -60,6 +62,12 @@ struct ClientSession::Impl {
                 continue;
             }
             const auto at = Clock::now();
+            std::vector<std::array<double, 4>> m;
+            {
+                std::lock_guard<std::mutex> g(mask_mu);
+                m = masks;
+            }
+            enc->SetMasks(m);
             if (!enc->Encode(px, cap.Width(), cap.Height(), stride, cap.RgbOrder(), &jpeg)) {
                 Log("JPEG encode failed");
                 continue;
@@ -168,6 +176,10 @@ struct ClientSession::Impl {
                             status = "dropped";
                             reason = killed ? "stopped by the user" : "the user has control";
                             ++self->stats_.dropped;
+                        } else if (watch_only && j.value("name", "") != "wait" && j.value("name", "") != "terminate" &&
+                                   j.value("name", "") != "answer") {
+                            status = "refused";
+                            reason = "watch-only mode: the user only wants you to look and talk";
                         } else {
                             status = Execute(j, &reason);
                             ++self->stats_.actions;
@@ -175,6 +187,12 @@ struct ClientSession::Impl {
                     }
                     Log("action " + j.value("name", std::string("?")) + " " + j.value("params", json::object()).dump() +
                         " -> " + status + (reason.empty() ? "" : " (" + reason + ")"));
+                    if (self->on_action) {
+                        const auto c = j.value("params", json::object()).value("coordinate", json::array());
+                        const bool xy = c.size() == 2 && c[0].is_number() && c[1].is_number();
+                        self->on_action(j.value("name", std::string()), xy ? (c[0].get<double>() + 0.5) / 1000 : -1,
+                                        xy ? (c[1].get<double>() + 0.5) / 1000 : -1, status);
+                    }
                     json r{{"type", "report"}, {"id", j["id"]}, {"status", status},
                            {"t_us", std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count()}};
                     if (!reason.empty()) r["reason"] = reason;
@@ -261,6 +279,24 @@ bool ClientSession::Start(std::string* err) {
     I.cap_th = std::thread([&I]() { I.CaptureLoop(); });
     I.ctl_th = std::thread([&I]() { I.ControlLoop(); });
     return true;
+}
+
+void ClientSession::Resume() {
+    Impl& I = *impl_;
+    if (!I.suspended || I.killed) return;
+    I.suspended = false;
+    if (I.ep) I.ep->Send(json{{"type", "user"}, {"state", "override_end"}}.dump());
+    I.Log("the agent has control again");
+    I.Status("watching");
+}
+
+bool ClientSession::Suspended() const { return impl_->suspended.load(); }
+
+void ClientSession::SetWatchOnly(bool on) { impl_->watch_only = on; }
+
+void ClientSession::SetMasks(std::vector<std::array<double, 4>> m) {
+    std::lock_guard<std::mutex> g(impl_->mask_mu);
+    impl_->masks = std::move(m);
 }
 
 void ClientSession::SendText(const std::string& text) {

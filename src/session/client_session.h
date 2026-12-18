@@ -10,6 +10,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <array>
+#include <vector>
 
 namespace hd {
 
@@ -32,11 +34,21 @@ public:
     std::function<void(const std::string&)> on_log;                       // human-readable events
     std::function<void(const std::string& text, bool done)> on_say;       // narration / questions
     std::function<void(const std::string& state)> on_status;              // watching / acting / paused / ...
+    // an action as executed (fx, fy: its point on the captured output, 0..1; < 0 when it has none)
+    std::function<void(const std::string& name, double fx, double fy, const std::string& status)> on_action;
 
     explicit ClientSession(ClientOptions o);
     ~ClientSession();
     bool Start(std::string* err);  // connect, hello / welcome, start capture + control threads
     void SendText(const std::string& text);
+    // After an override (the user took control): hand control back to the agent ("carry on", FR-C-51).
+    void Resume();
+    [[nodiscard]] bool Suspended() const;
+    // Watch only (FR-C-54): the agent sees and talks but every input action is refused.
+    void SetWatchOnly(bool on);
+    // Regions of the captured output (fractions 0..1: x, y, w, h) blanked in every frame before it is sent: the
+    // client's own overlay, so the model never reads it (FR-C-26).
+    void SetMasks(std::vector<std::array<double, 4>> masks);
     void Stop();                   // bye, release inputs, join
     [[nodiscard]] bool Running() const { return running_.load(); }
     [[nodiscard]] const ClientStats& Stats() const { return stats_; }

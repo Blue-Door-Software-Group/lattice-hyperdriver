@@ -67,6 +67,12 @@ void FrameEncoder::Scale(const uint8_t* src, int sw, int sh, int stride, bool rg
 bool FrameEncoder::Encode(const uint8_t* src, int sw, int sh, int stride, bool rgb_order, std::vector<uint8_t>* jpeg) {
     auto t0 = std::chrono::steady_clock::now();
     Scale(src, sw, sh, stride, rgb_order);
+    for (const auto& m : masks_) {  // the client's own UI: flat grey
+        const int x0 = std::clamp(static_cast<int>(m[0] * w_), 0, w_), y0 = std::clamp(static_cast<int>(m[1] * h_), 0, h_);
+        const int x1 = std::clamp(static_cast<int>((m[0] + m[2]) * w_ + 1), 0, w_);
+        const int y1 = std::clamp(static_cast<int>((m[1] + m[3]) * h_ + 1), 0, h_);
+        for (int y = y0; y < y1; ++y) std::fill(&rgb_[(static_cast<size_t>(y) * w_ + x0) * 3], &rgb_[(static_cast<size_t>(y) * w_ + x1) * 3], 96);
+    }
     scale_ms_ = Ms(t0);
     t0 = std::chrono::steady_clock::now();
     unsigned char* buf = nullptr;
