@@ -31,6 +31,9 @@ struct ClientOptions {
     // after an override, hand control back once the user has been idle this long (<= 0: only Carry on or a new
     // instruction hands it back)
     double auto_resume_s = 2.0;
+    // adjust the system's microphone input volume between utterances: down when speech clipped, up when it was too
+    // quiet (the default input only)
+    bool auto_mic_level = true;
     std::string client_name = "hyperdriver-client";
     PolicyConfig policy;           // limits, confirm-before-act categories, window deny list (D9)
     double confirm_timeout_s = 60; // an unanswered confirmation is declined after this long

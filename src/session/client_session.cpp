@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "audio/audio_source.h"
+#include "audio/mic_level.h"
 #include "capture/focus_watcher.h"
 #include "capture/screen_source.h"
 #include "input/evdev_monitor.h"
@@ -145,6 +146,36 @@ struct ClientSession::Impl {
     std::atomic<int> new_w{0}, new_h{0};  // the frame size from that welcome (capture thread applies it)
     std::mutex mask_mu, mic_mu;
     std::unique_ptr<audio::AudioSource> mic;
+    // automatic microphone level (ClientOptions::auto_mic_level): the real microphone's utterances only
+    std::atomic<bool> mic_is_device{false};
+    audio::MicLevel mic_level;
+    std::mutex level_mu;
+    std::unique_ptr<audio::SystemMicVolume> sysvol;
+    bool sysvol_tried = false, said_at_max = false;
+    void AdjustMicLevel() {
+        const auto d = mic_level.End();
+        if (d.db == 0 || !o.auto_mic_level) return;
+        std::lock_guard<std::mutex> g(level_mu);
+        if (!sysvol_tried) {
+            sysvol_tried = true;
+            sysvol = audio::MakeSystemMicVolume();
+            if (!sysvol) Log("microphone level: cannot adjust it here (neither wpctl nor pactl works)");
+        }
+        if (!sysvol) return;
+        const auto v = sysvol->Get();
+        if (!v) return;
+        const double nv = audio::SystemMicVolume::Scaled(*v, d.db);
+        if (std::abs(nv - *v) < 0.005) {
+            if (d.db > 0 && !said_at_max) Log("microphone level: at its maximum and still quiet; speak closer to it");
+            said_at_max = said_at_max || d.db > 0;
+            return;
+        }
+        if (!sysvol->Set(nv)) return;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.2f -> %.2f", *v, nv);
+        Log(std::string("microphone level ") + buf + ": " + d.why);
+        rec.Event(Us(), "mic_level", {{"from", *v}, {"to", nv}, {"db", d.db}, {"why", d.why}});
+    }
     std::vector<std::array<double, 4>> masks, privacy;
     Recorder rec;
     int64_t Us() const { return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count(); }
@@ -537,6 +568,8 @@ struct ClientSession::Impl {
                 }
             }
             PumpConfirm();
+            // the Mic button keeps listening: judge the level every 10 s of audio
+            if (mic_is_device && mic_level.Samples() >= 160000) AdjustMicLevel();
             // auto resume after an override once the user has been idle
             if (suspended && !killed && !ui_focused && !reconnect_hold && o.auto_resume_s > 0 &&
                 Clock::now() - mon.LastInput() > std::chrono::duration<double>(o.auto_resume_s))
@@ -669,8 +702,18 @@ bool ClientSession::StartMic(const std::string& target, std::string* err) {
     if (impl_->mic || !impl_->ep) return impl_->mic != nullptr;
     auto m = audio::MakePipeWireSource(target);
     auto* ep = impl_->ep.get();
-    if (!m->Start([ep](const int16_t* x, size_t n) { ep->SendAudio(x, n); }, err)) return false;
+    Impl* I = impl_.get();
+    const bool level = target.empty();  // the level is adjusted on the default input only
+    I->mic_level.End();                 // a fresh utterance
+    if (!m->Start(
+            [ep, I, level](const int16_t* x, size_t n) {
+                ep->SendAudio(x, n);
+                if (level) I->mic_level.Feed(x, n);
+            },
+            err))
+        return false;
     impl_->mic = std::move(m);
+    impl_->mic_is_device = level;
     impl_->Log("microphone on");
     return true;
 }
@@ -696,6 +739,7 @@ void ClientSession::StopMic() {
     m->Stop();
     if (impl_->ep) impl_->ep->EndAudio();
     impl_->Log("microphone off");
+    if (impl_->mic_is_device.exchange(false)) impl_->AdjustMicLevel();  // between utterances: push-to-talk released
 }
 
 bool ClientSession::MicOn() const {
