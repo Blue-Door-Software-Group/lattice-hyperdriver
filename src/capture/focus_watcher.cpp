@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <map>
+#include <vector>
 
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 
@@ -16,6 +17,7 @@ struct FocusWatcher::State {
     zwlr_foreign_toplevel_manager_v1* mgr = nullptr;
     wl_seat* seat = nullptr;
     uint64_t activate = 0;  // a pending Activate (watcher thread does it), under mu
+    std::vector<std::string> close_apps;  // pending CloseApp requests (app id substrings), under mu
     struct Top {
         std::string app_id, title;
         bool activated = false;
@@ -27,15 +29,20 @@ struct FocusWatcher::State {
     mutable std::mutex mu;
     Window focused;
     uint64_t focused_token = 0;
+    std::vector<Window> all;
 
     void Recompute() {
         Window w;
         uint64_t tok = 0;
-        for (const auto& [h, t] : tops)
+        std::vector<Window> v;
+        for (const auto& [h, t] : tops) {
             if (t.activated) w = {t.app_id, t.title}, tok = reinterpret_cast<uintptr_t>(h);
+            if (!t.app_id.empty() || !t.title.empty()) v.push_back({t.app_id, t.title});
+        }
         std::lock_guard<std::mutex> g(mu);
         focused = w;
         focused_token = tok;
+        all = std::move(v);
     }
 };
 
@@ -136,6 +143,15 @@ bool FocusWatcher::Start(std::string* err) {
                         zwlr_foreign_toplevel_handle_v1_activate(h, s_->seat);
                         wl_display_flush(s_->dpy);
                     }
+            std::vector<std::string> cl;
+            {
+                std::lock_guard<std::mutex> g(s_->mu);
+                cl.swap(s_->close_apps);
+            }
+            for (const auto& sub : cl)
+                for (auto& [h, t] : s_->tops)
+                    if (t.app_id.find(sub) != std::string::npos) zwlr_foreign_toplevel_handle_v1_close(h);
+            if (!cl.empty()) wl_display_flush(s_->dpy);
             if (poll(&p, 1, 10) > 0) {
                 if (wl_display_read_events(s_->dpy) < 0) break;
             } else {
@@ -167,6 +183,18 @@ FocusWatcher::Window FocusWatcher::Focused() const {
     if (!s_) return {};
     std::lock_guard<std::mutex> g(s_->mu);
     return s_->focused;
+}
+
+void FocusWatcher::CloseApp(const std::string& app_id_part) {
+    if (!s_) return;
+    std::lock_guard<std::mutex> g(s_->mu);
+    s_->close_apps.push_back(app_id_part);
+}
+
+std::vector<FocusWatcher::Window> FocusWatcher::Windows() const {
+    if (!s_) return {};
+    std::lock_guard<std::mutex> g(s_->mu);
+    return s_->all;
 }
 
 }  // namespace hd::capture

@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace hd::capture {
 
@@ -24,6 +25,8 @@ public:
     void Stop();
     [[nodiscard]] bool Available() const { return available_; }
     [[nodiscard]] Window Focused() const;  // empty fields when none (e.g. the desktop)
+    [[nodiscard]] std::vector<Window> Windows() const;  // every open window (tests: what is on the screen)
+    void CloseApp(const std::string& app_id_part);       // asks every window whose app id contains it to close (tests)
     // An opaque token for the focused window (0: none), and a request to give it keyboard focus again (e.g. after
     // the user clicked the client's own panel). Activate returns false if that window is gone.
     [[nodiscard]] uint64_t FocusedToken() const;
