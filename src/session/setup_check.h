@@ -18,5 +18,9 @@ struct SetupItem {
 
 std::vector<SetupItem> CheckSetup(bool check_capture = true);
 std::string FormatSetup(const std::vector<SetupItem>& items);  // plain text, one block per item
+#ifdef __APPLE__
+// macOS: ask the system to show its permission prompts for what is still missing (and list the app in the panes)
+void RequestMissingPermissions();
+#endif
 
 }  // namespace hd

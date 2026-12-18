@@ -558,6 +558,12 @@ public:
         carry_->setEnabled(false);
         auto* stop = new QPushButton("Stop");
         watch_ = new QCheckBox("Watch only");
+#ifdef __APPLE__
+        // macOS: input injection and the override monitor are not written yet (docs/mac-client.md, milestone 3)
+        watch_->setChecked(true);
+        watch_->setEnabled(false);
+        watch_->setToolTip("On macOS the agent cannot act yet: it watches and talks only.");
+#endif
         mic_ = new QPushButton("Mic");
         mic_->setCheckable(true);
         mic_->setToolTip("Speak to the agent (speech is transcribed by the backend)");
@@ -665,10 +671,16 @@ public:
         if (!missing) return;
         const QString text = QString::fromStdString(hd::FormatSetup(items));
         Log("setup check:\n" + text);
-        QMessageBox box(QMessageBox::Warning, "Hyperdriver setup", "This computer still needs some one-time setup:", QMessageBox::Ok, this);
-        box.setDetailedText(text);
-        box.setInformativeText(text.left(600));
-        box.exec();
+        std::fprintf(stderr, "setup check:\n%s", text.toUtf8().constData());
+#ifdef __APPLE__
+        hd::RequestMissingPermissions();  // macOS shows its own prompts and lists the app in those panes
+#endif
+        auto* box = new QMessageBox(QMessageBox::Warning, "Hyperdriver setup",
+                                    "This computer still needs some one-time setup:", QMessageBox::Ok, this);
+        box->setDetailedText(text);
+        box->setInformativeText(text.left(600));
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->show();  // not modal: the panel stays usable (and the app can be driven while the box is open)
     }
 
     // --connect: connect at start; --text: then send this instruction

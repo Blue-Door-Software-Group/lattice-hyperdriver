@@ -38,7 +38,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<Clock::rep> last_{0};
     std::atomic<int> ptt_code_{-1};
-    void* native_ = nullptr;  // platform state (macOS: the event tap's run loop), owned by the platform file
+    [[maybe_unused]] void* native_ = nullptr;  // platform state (macOS: the event tap's run loop), platform file
 };
 
 }  // namespace hd::input

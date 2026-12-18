@@ -22,6 +22,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 elseif(APPLE)
   set(HD_MAC ON)
   enable_language(OBJCXX)
+  # "-": ad hoc (permissions may need granting again after a rebuild); a stable identity keeps them
+  set(HD_CODESIGN_IDENTITY "-" CACHE STRING "codesign identity for the app bundle")
 else()
   message(FATAL_ERROR "Hyperdriver client: Linux or macOS")
 endif()
@@ -69,15 +71,20 @@ if(HD_LINUX)
   target_link_libraries(hd_core PUBLIC PkgConfig::WAYLAND PkgConfig::PIPEWIRE PkgConfig::SYSTEMD)
 endif()
 if(HD_MAC)
-  target_sources(hd_core PRIVATE src/capture/screen_source_mac.mm)
-  set_source_files_properties(src/capture/screen_source_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-  target_link_libraries(hd_core PUBLIC "-framework Foundation" "-framework CoreGraphics" "-framework CoreMedia"
+  # written: capture, computer description, setup check; pending (watch only until then): input, monitor, focus,
+  # microphone (src/platform_pending_mac.mm)
+  set(HD_MAC_SRCS src/capture/screen_source_mac.mm src/session/environment_mac.mm src/session/setup_check_mac.mm
+                  src/platform_pending_mac.mm)
+  target_sources(hd_core PRIVATE ${HD_MAC_SRCS})
+  set_source_files_properties(${HD_MAC_SRCS} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(hd_core PUBLIC "-framework Foundation" "-framework AppKit" "-framework ApplicationServices"
+                                       "-framework AVFoundation" "-framework CoreGraphics" "-framework CoreMedia"
                                        "-framework CoreVideo" "-framework ScreenCaptureKit")
 endif()
 target_compile_options(hd_core PRIVATE -O3 -Wall)
 
-# the client needs every platform back end; until the macOS ones exist (docs/mac-client.md) it is Linux only
-set(HD_CLIENT ${HD_LINUX})
+# the client: on macOS some back ends are still pending (src/platform_pending_mac.mm) and the app runs watch only
+set(HD_CLIENT ON)
 
 add_executable(policy_check tools/policy_check.cpp)
 target_link_libraries(policy_check PRIVATE hd_core)
@@ -112,6 +119,13 @@ if(Qt6_FOUND)
   if(HD_CLIENT)
     add_executable(hyperdriver src/app/app.cpp)
     target_link_libraries(hyperdriver PRIVATE hd_core Qt6::Widgets)
+    if(HD_MAC)  # an app bundle: macOS ties the privacy permissions to it (signed in place, see docs/mac-client.md)
+      set_target_properties(hyperdriver PROPERTIES MACOSX_BUNDLE ON OUTPUT_NAME hyperdriver
+                            MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/packaging/macos/Info.plist.in)
+      add_custom_command(TARGET hyperdriver POST_BUILD
+                         COMMAND codesign --force --sign "${HD_CODESIGN_IDENTITY}" $<TARGET_BUNDLE_DIR:hyperdriver>
+                         COMMENT "signing the app bundle (${HD_CODESIGN_IDENTITY})")
+    endif()
     find_package(LayerShellQt QUIET)
     if(LayerShellQt_FOUND)
       target_link_libraries(hyperdriver PRIVATE LayerShellQt::Interface)
