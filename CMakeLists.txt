@@ -45,11 +45,19 @@ target_compile_options(hd_core PRIVATE -O3 -Wall)
 add_executable(hyperdriver-cli src/app/cli.cpp)
 target_link_libraries(hyperdriver-cli PRIVATE hd_core)
 
+# test tools: a stand-in user (override / kill) and fault injection (stuck inputs)
+add_executable(fake_user tools/fake_user.cpp)
+add_executable(crash_press tools/crash_press.cpp)
+target_link_libraries(crash_press PRIVATE hd_core)
+
 # Qt 6 tools and (later) the desktop app
 find_package(Qt6 COMPONENTS Widgets)
 if(Qt6_FOUND)
   add_executable(reaction_bench tools/reaction_bench.cpp)
   target_link_libraries(reaction_bench PRIVATE Qt6::Widgets)
+
+  add_executable(input_probe tools/input_probe.cpp)
+  target_link_libraries(input_probe PRIVATE Qt6::Widgets)
 
   add_executable(hyperdriver src/app/app.cpp)
   target_link_libraries(hyperdriver PRIVATE hd_core Qt6::Widgets)

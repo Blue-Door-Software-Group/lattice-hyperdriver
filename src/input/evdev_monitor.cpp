@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -60,22 +61,41 @@ void EvdevMonitor::Loop() {
         }
         closedir(d);
     };
+    // hot-plugged devices: rescan as soon as udev creates a node or sets its permissions
+    const int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ino >= 0) inotify_add_watch(ino, "/dev/input", IN_CREATE | IN_ATTRIB | IN_DELETE);
     auto last_scan = Clock::now() - std::chrono::seconds(10);
     Clock::time_point last_esc{};
+    bool rescan_now = true;
     while (!stop_) {
-        if (Clock::now() - last_scan > std::chrono::seconds(2)) {
+        if (rescan_now || Clock::now() - last_scan > std::chrono::seconds(5)) {
+            for (auto it = open_fds.begin(); it != open_fds.end();)  // forget unreadable entries: their mode may change
+                it = it->second < 0 ? open_fds.erase(it) : std::next(it);
             rescan();
             last_scan = Clock::now();
+            rescan_now = false;
         }
         std::vector<pollfd> p;
+        if (ino >= 0) p.push_back({ino, POLLIN, 0});
         for (auto& [path, fd] : open_fds)
             if (fd >= 0) p.push_back({fd, POLLIN, 0});
         if (p.empty() || poll(p.data(), p.size(), 100) <= 0) continue;
+        if (ino >= 0 && (p[0].revents & POLLIN)) {
+            char buf[4096];
+            while (read(ino, buf, sizeof(buf)) > 0) {
+            }
+            rescan_now = true;
+        }
         for (auto& q : p) {
+            if (q.fd == ino) continue;
             if (!(q.revents & POLLIN)) {
-                if (q.revents & (POLLERR | POLLHUP)) {  // unplugged
-                    for (auto& [path, fd] : open_fds)
-                        if (fd == q.fd) close(fd), fd = -1;
+                if (q.revents & (POLLERR | POLLHUP)) {  // unplugged: forget it, so a re-plug is opened again
+                    for (auto it = open_fds.begin(); it != open_fds.end(); ++it)
+                        if (it->second == q.fd) {
+                            close(it->second);
+                            open_fds.erase(it);
+                            break;
+                        }
                 }
                 continue;
             }
@@ -96,6 +116,7 @@ void EvdevMonitor::Loop() {
     }
     for (auto& [path, fd] : open_fds)
         if (fd >= 0) close(fd);
+    if (ino >= 0) close(ino);
 }
 
 }  // namespace hd::input
