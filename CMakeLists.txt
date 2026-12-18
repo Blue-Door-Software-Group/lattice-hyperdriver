@@ -24,6 +24,10 @@ elseif(APPLE)
   enable_language(OBJCXX)
   # "-": ad hoc (permissions may need granting again after a rebuild); a stable identity keeps them
   set(HD_CODESIGN_IDENTITY "-" CACHE STRING "codesign identity for the app bundle")
+  # a keychain of its own for that identity (it must be on the user's keychain search list), unlocked with the
+  # password in this file before signing: builds over ssh cannot use the login keychain, which stays locked there
+  set(HD_CODESIGN_KEYCHAIN "" CACHE FILEPATH "keychain holding HD_CODESIGN_IDENTITY (optional)")
+  set(HD_CODESIGN_KEYCHAIN_PASSWORD_FILE "" CACHE FILEPATH "file with that keychain's password (optional)")
 else()
   message(FATAL_ERROR "Hyperdriver client: Linux or macOS")
 endif()
@@ -125,7 +129,9 @@ if(Qt6_FOUND)
       set_target_properties(hyperdriver PROPERTIES MACOSX_BUNDLE ON OUTPUT_NAME hyperdriver
                             MACOSX_BUNDLE_INFO_PLIST ${CMAKE_SOURCE_DIR}/packaging/macos/Info.plist.in)
       add_custom_command(TARGET hyperdriver POST_BUILD
-                         COMMAND codesign --force --sign "${HD_CODESIGN_IDENTITY}" $<TARGET_BUNDLE_DIR:hyperdriver>
+                         COMMAND ${CMAKE_SOURCE_DIR}/packaging/macos/sign.sh "${HD_CODESIGN_IDENTITY}"
+                                 $<TARGET_BUNDLE_DIR:hyperdriver> "${HD_CODESIGN_KEYCHAIN}"
+                                 "${HD_CODESIGN_KEYCHAIN_PASSWORD_FILE}"
                          COMMENT "signing the app bundle (${HD_CODESIGN_IDENTITY})")
     endif()
     find_package(LayerShellQt QUIET)
