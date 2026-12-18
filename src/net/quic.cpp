@@ -11,7 +11,6 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <poll.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -159,7 +158,7 @@ std::string LoadOrCreateToken(const std::string& dir) {
 struct Endpoint::Impl {
     Endpoint* self = nullptr;
     bool server = false;
-    int fd = -1, efd = -1;
+    int fd = -1, efd = -1, wfd = -1;  // efd/wfd: a self-pipe that wakes the loop (eventfd is Linux-only)
     SSL_CTX* ctx = nullptr;
     SSL* listener = nullptr;
     SSL* conn = nullptr;
@@ -215,9 +214,16 @@ struct Endpoint::Impl {
     std::vector<InStream> ins;
     std::vector<OutStream> outs;
 
+    bool OpenWake() {
+        int p[2];
+        if (pipe(p) != 0) return false;
+        for (int x : p) fcntl(x, F_SETFL, fcntl(x, F_GETFL) | O_NONBLOCK);
+        efd = p[0], wfd = p[1];
+        return true;
+    }
     void Wake() {
-        uint64_t one = 1;
-        (void)!write(efd, &one, 8);
+        const char one = 1;
+        (void)!write(wfd, &one, 1);
     }
     void Error(std::string e) {
         std::lock_guard<std::mutex> g(mu);
@@ -498,8 +504,9 @@ struct Endpoint::Impl {
             ms = std::min(ms, 5);
             pollfd p[2] = {{fd, POLLIN, 0}, {efd, POLLIN, 0}};
             if (poll(p, 2, ms) > 0 && (p[1].revents & POLLIN)) {
-                uint64_t v;
-                (void)!read(efd, &v, 8);
+                char v[64];
+                while (read(efd, v, sizeof(v)) > 0) {
+                }
             }
         }
     }
@@ -516,13 +523,17 @@ Endpoint::~Endpoint() {
     if (impl_->ctx) SSL_CTX_free(impl_->ctx);
     if (impl_->fd >= 0) close(impl_->fd);
     if (impl_->efd >= 0) close(impl_->efd);
+    if (impl_->wfd >= 0) close(impl_->wfd);
 }
 
 std::unique_ptr<Endpoint> Endpoint::Server(uint16_t port, const Identity& id, std::string* err) {
     std::unique_ptr<Endpoint> e(new Endpoint());
     Impl& I = *e->impl_;
     I.server = true;
-    I.efd = eventfd(0, EFD_NONBLOCK);
+    if (!I.OpenWake()) {
+        *err = "pipe failed";
+        return nullptr;
+    }
     I.fd = socket(AF_INET6, SOCK_DGRAM, 0);
     int no = 0;
     setsockopt(I.fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no));
@@ -637,7 +648,10 @@ std::unique_ptr<Endpoint> Endpoint::Client(const std::string& host, uint16_t por
     I.pin = pin;
     I.host = host;
     I.port = port;
-    I.efd = eventfd(0, EFD_NONBLOCK);
+    if (!I.OpenWake()) {
+        *err = "pipe failed";
+        return nullptr;
+    }
     if (!I.Dial(err)) return nullptr;
     I.th = std::thread([&I]() { I.Loop(); });
     return e;

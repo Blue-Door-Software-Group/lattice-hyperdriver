@@ -40,6 +40,9 @@
 #include <LayerShellQt/Window>
 #endif
 
+#ifdef __APPLE__
+#include "app/mac_focus.h"
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -210,6 +213,9 @@ public:
         windowHandle()->setFlag(Qt::WindowTransparentForInput, true);
         setGeometry(QGuiApplication::primaryScreen()->geometry());
         show();
+#ifdef __APPLE__
+        hd::mac::ConfigureOverlay(static_cast<unsigned long long>(winId()));
+#endif
     }
     void SetState(const QString& s) override {
         std::fprintf(stderr, "state: %s\n", s.toUtf8().constData());
@@ -674,10 +680,16 @@ public:
         if (!missing) return;
         const QString text = QString::fromStdString(hd::FormatSetup(items));
         Log("setup check:\n" + text);
-        QMessageBox box(QMessageBox::Warning, "Hyperdriver setup", "This computer still needs some one-time setup:", QMessageBox::Ok, this);
-        box.setDetailedText(text);
-        box.setInformativeText(text.left(600));
-        box.exec();
+        std::fprintf(stderr, "setup check:\n%s", text.toUtf8().constData());
+#ifdef __APPLE__
+        hd::RequestMissingPermissions();  // macOS shows its own prompts and lists the app in those panes
+#endif
+        auto* box = new QMessageBox(QMessageBox::Warning, "Hyperdriver setup",
+                                    "This computer still needs some one-time setup:", QMessageBox::Ok, this);
+        box->setDetailedText(text);
+        box->setInformativeText(text.left(600));
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->show();  // not modal: the panel stays usable (and the app can be driven while the box is open)
     }
 
     // --connect: connect at start; --text: then send this instruction
@@ -835,6 +847,9 @@ private:
             Log("note: this desktop does not say which window has focus, so the window deny list cannot be enforced");
         connect_->setText("Disconnect");
         SetState("watching");
+        // the panel does not keep the keyboard after connecting (macOS makes a launched app frontmost; a spoken
+        // instruction never goes through the panel, so the agent would stay held)
+        ReleaseKeyboard();
     }
 
     void Disconnect() {
@@ -877,7 +892,14 @@ private:
         (void)take;
 #endif
     }
-    void ReleaseKeyboard() { SetKeyboard(false); }
+    void ReleaseKeyboard() {
+        SetKeyboard(false);
+#ifdef __APPLE__
+        // the panel is an ordinary window here: step back so the app the user was in has the keyboard again (the
+        // agent is held while one of our windows has it)
+        hd::mac::YieldKeyboardFocus();
+#endif
+    }
 
     QString HintText() const {
         QString t = settings_.ptt_key.isEmpty() ? "" : "Hold " + PttLabel(settings_.ptt_key) + " to talk. ";
@@ -905,6 +927,9 @@ private:
 
     void PushMasks() {  // the client's own UI is blanked from every frame (FR-C-26)
         if (!session_) return;
+#ifdef __APPLE__
+        return;  // ScreenCaptureKit leaves this app's windows out of the frames: nothing to blank
+#endif
         auto m = ov_->Masks();
         for (auto& r : Masks()) m.push_back(r);
         session_->SetMasks(m);
@@ -996,9 +1021,13 @@ int main(int argc, char** argv) {
     const bool wayland = QGuiApplication::platformName() == "wayland";
     const bool xcb = QGuiApplication::platformName() == "xcb";
     if (overlay == "auto")
+#ifdef __APPLE__
+        overlay = "mac";
+#else
         overlay = LayerShell() ? "layer" : xcb ? "x11" : (wayland && qEnvironmentVariableIsSet("DISPLAY")) ? "helper" : "none";
+#endif
     std::unique_ptr<OverlayIf> ov;
-    if (overlay == "layer" || overlay == "x11") {
+    if (overlay == "layer" || overlay == "x11" || overlay == "mac") {
         auto o = std::make_unique<Overlay>(/*x11=*/overlay == "x11");
         o->Place();
         ov = std::move(o);

@@ -44,12 +44,26 @@ public:
     // the default input's volume as the system shows it (0..1, cubic like the volume sliders); nullopt: unknown
     virtual std::optional<double> Get() = 0;
     virtual bool Set(double v) = 0;
-    virtual std::string Name() const = 0;  // "wpctl" / "pactl"
+    virtual std::string Name() const = 0;  // "wpctl" / "pactl" / "coreaudio"
     // the volume that changes the signal by db (the slider is cubic: signal amplitude = volume^3)
     static double Scaled(double v, double db);
+    // Change the signal by db. *from / *to: the volume before / after as the system shows it. False: unknown or no
+    // change possible (at the end of its range: *to == *from). Default: Get, Scaled, Set (a cubic slider);
+    // macOS sets the device's gain in decibels directly.
+    virtual bool Adjust(double db, double* from, double* to) {
+        const auto v = Get();
+        if (!v) return false;
+        *from = *v;
+        *to = Scaled(*v, db);
+        if (*to - *from < 0.005 && *from - *to < 0.005) {
+            *to = *from;
+            return false;
+        }
+        return Set(*to);
+    }
 };
 
-// nullptr when neither tool is available
+// the platform's control of the default input (Linux: wpctl, else pactl; macOS: CoreAudio); nullptr when none
 std::unique_ptr<SystemMicVolume> MakeSystemMicVolume();
 
 }  // namespace hd::audio
