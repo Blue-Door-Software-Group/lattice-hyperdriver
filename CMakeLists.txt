@@ -12,58 +12,85 @@ find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 find_package(nlohmann_json 3 REQUIRED)
 pkg_check_modules(SSL REQUIRED IMPORTED_TARGET openssl>=3.5)
-pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
-pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
-pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)  # sd-bus, for the desktop portal
-pkg_get_variable(WAYLAND_SCANNER wayland-scanner wayland_scanner)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(HD_LINUX ON)
+  pkg_check_modules(WAYLAND REQUIRED IMPORTED_TARGET wayland-client)
+  pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
+  pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)  # sd-bus, for the desktop portal
+  pkg_get_variable(WAYLAND_SCANNER wayland-scanner wayland_scanner)
+elseif(APPLE)
+  set(HD_MAC ON)
+  enable_language(OBJCXX)
+else()
+  message(FATAL_ERROR "Hyperdriver client: Linux or macOS")
+endif()
 
-# Wayland protocol glue (ext-image-copy-capture-v1 and its source protocol)
-set(GEN ${CMAKE_BINARY_DIR}/protocols)
-file(MAKE_DIRECTORY ${GEN})
-set(PROTO_SRCS)
-foreach(p ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 ext-image-copy-capture-v1
-          wlr-foreign-toplevel-management-unstable-v1)
-  set(xml ${CMAKE_SOURCE_DIR}/protocols/${p}.xml)
-  add_custom_command(OUTPUT ${GEN}/${p}-client-protocol.h ${GEN}/${p}-protocol.c
-    COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${GEN}/${p}-client-protocol.h
-    COMMAND ${WAYLAND_SCANNER} private-code ${xml} ${GEN}/${p}-protocol.c
-    DEPENDS ${xml})
-  list(APPEND PROTO_SRCS ${GEN}/${p}-protocol.c ${GEN}/${p}-client-protocol.h)
-endforeach()
-enable_language(C)
+if(HD_LINUX)
+  # Wayland protocol glue (ext-image-copy-capture-v1 and its source protocol)
+  set(GEN ${CMAKE_BINARY_DIR}/protocols)
+  file(MAKE_DIRECTORY ${GEN})
+  set(PROTO_SRCS)
+  foreach(p ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 ext-image-copy-capture-v1
+            wlr-foreign-toplevel-management-unstable-v1)
+    set(xml ${CMAKE_SOURCE_DIR}/protocols/${p}.xml)
+    add_custom_command(OUTPUT ${GEN}/${p}-client-protocol.h ${GEN}/${p}-protocol.c
+      COMMAND ${WAYLAND_SCANNER} client-header ${xml} ${GEN}/${p}-client-protocol.h
+      COMMAND ${WAYLAND_SCANNER} private-code ${xml} ${GEN}/${p}-protocol.c
+      DEPENDS ${xml})
+    list(APPEND PROTO_SRCS ${GEN}/${p}-protocol.c ${GEN}/${p}-client-protocol.h)
+  endforeach()
+  enable_language(C)
+endif()
 
+# portable: transport, session, safety policy, recorder, encoder, audio files
 add_library(hd_core STATIC
   src/net/quic.cpp
-  src/capture/wayland_capture.cpp
-  src/capture/focus_watcher.cpp
-  src/capture/portal_capture.cpp
   src/session/action_policy.cpp
   src/session/recorder.cpp
-  src/session/setup_check.cpp
   src/media/frame_encoder.cpp
-  src/input/input_sink_linux.cpp
-  src/input/input_monitor_linux.cpp
   src/session/client_session.cpp
-  src/audio/audio_source.cpp
-  ${PROTO_SRCS})
-target_include_directories(hd_core PUBLIC ${CMAKE_SOURCE_DIR}/src ${GEN})
-target_link_libraries(hd_core PUBLIC PkgConfig::SSL PkgConfig::WAYLAND PkgConfig::TURBOJPEG PkgConfig::PIPEWIRE PkgConfig::SYSTEMD nlohmann_json::nlohmann_json Threads::Threads)
+  src/audio/audio_source.cpp)
+target_include_directories(hd_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(hd_core PUBLIC PkgConfig::SSL PkgConfig::TURBOJPEG nlohmann_json::nlohmann_json Threads::Threads)
+# platform back ends (ADR 0001 D12): Linux here; macOS per docs/mac-client.md
+if(HD_LINUX)
+  target_sources(hd_core PRIVATE
+    src/capture/wayland_capture.cpp
+    src/capture/focus_watcher_wayland.cpp
+    src/capture/portal_capture.cpp
+    src/session/setup_check_linux.cpp
+    src/session/environment_linux.cpp
+    src/input/input_sink_linux.cpp
+    src/input/input_monitor_linux.cpp
+    src/audio/audio_pipewire.cpp
+    ${PROTO_SRCS})
+  target_include_directories(hd_core PUBLIC ${GEN})
+  target_link_libraries(hd_core PUBLIC PkgConfig::WAYLAND PkgConfig::PIPEWIRE PkgConfig::SYSTEMD)
+endif()
 target_compile_options(hd_core PRIVATE -O3 -Wall)
 
-add_executable(hyperdriver-cli src/app/cli.cpp)
-target_link_libraries(hyperdriver-cli PRIVATE hd_core)
+# the client needs every platform back end; until the macOS ones exist (docs/mac-client.md) it is Linux only
+set(HD_CLIENT ${HD_LINUX})
 
-# test tools: a stand-in user (override / kill) and fault injection (stuck inputs)
-add_executable(click_at tools/click_at.cpp)
-target_link_libraries(click_at PRIVATE hd_core)
-add_executable(focus_probe tools/focus_probe.cpp)
-target_link_libraries(focus_probe PRIVATE hd_core)
 add_executable(policy_check tools/policy_check.cpp)
 target_link_libraries(policy_check PRIVATE hd_core)
-add_executable(fake_user tools/fake_user.cpp)
-add_executable(crash_press tools/crash_press.cpp)
-target_link_libraries(crash_press PRIVATE hd_core)
+
+if(HD_CLIENT)
+  add_executable(hyperdriver-cli src/app/cli.cpp)
+  target_link_libraries(hyperdriver-cli PRIVATE hd_core)
+endif()
+
+# test tools: a stand-in user (override / kill), fault injection (stuck inputs), window probes
+if(HD_LINUX)
+  add_executable(click_at tools/click_at.cpp)
+  target_link_libraries(click_at PRIVATE hd_core)
+  add_executable(focus_probe tools/focus_probe.cpp)
+  target_link_libraries(focus_probe PRIVATE hd_core)
+  add_executable(fake_user tools/fake_user.cpp)
+  add_executable(crash_press tools/crash_press.cpp)
+  target_link_libraries(crash_press PRIVATE hd_core)
+endif()
 
 # Qt 6 tools and (later) the desktop app
 find_package(Qt6 COMPONENTS Widgets)
@@ -74,11 +101,13 @@ if(Qt6_FOUND)
   add_executable(input_probe tools/input_probe.cpp)
   target_link_libraries(input_probe PRIVATE Qt6::Widgets)
 
-  add_executable(hyperdriver src/app/app.cpp)
-  target_link_libraries(hyperdriver PRIVATE hd_core Qt6::Widgets)
-  find_package(LayerShellQt QUIET)
-  if(LayerShellQt_FOUND)
-    target_link_libraries(hyperdriver PRIVATE LayerShellQt::Interface)
-    target_compile_definitions(hyperdriver PRIVATE HD_LAYER_SHELL)
+  if(HD_CLIENT)
+    add_executable(hyperdriver src/app/app.cpp)
+    target_link_libraries(hyperdriver PRIVATE hd_core Qt6::Widgets)
+    find_package(LayerShellQt QUIET)
+    if(LayerShellQt_FOUND)
+      target_link_libraries(hyperdriver PRIVATE LayerShellQt::Interface)
+      target_compile_definitions(hyperdriver PRIVATE HD_LAYER_SHELL)
+    endif()
   endif()
 endif()
