@@ -61,6 +61,9 @@ sudo apt install build-essential cmake ninja-build pkg-config libwayland-dev way
   ```
 - Override detection reads the physical keyboards and pointers: your user must be in the `input` group.
 
+`./build/hyperdriver-cli --check` reports what this computer still needs and how to fix it; the app shows the same
+at start when something required is missing, and when it cannot connect.
+
 ## Build and run
 
 ```bash

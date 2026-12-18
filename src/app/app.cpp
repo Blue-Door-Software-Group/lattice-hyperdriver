@@ -19,6 +19,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
@@ -49,6 +50,7 @@
 #include <memory>
 
 #include "session/client_session.h"
+#include "session/setup_check.h"
 
 namespace {
 
@@ -645,6 +647,20 @@ public:
         poll_.start();
     }
 
+    // FR-C-04: at start, say plainly what this computer still needs (capture is checked when connecting)
+    void CheckSetupAtStart() {
+        const auto items = hd::CheckSetup(/*check_capture=*/false);
+        bool missing = false;
+        for (const auto& it : items) missing = missing || (!it.ok && it.required);
+        if (!missing) return;
+        const QString text = QString::fromStdString(hd::FormatSetup(items));
+        Log("setup check:\n" + text);
+        QMessageBox box(QMessageBox::Warning, "Hyperdriver setup", "This computer still needs some one-time setup:", QMessageBox::Ok, this);
+        box.setDetailedText(text);
+        box.setInformativeText(text.left(600));
+        box.exec();
+    }
+
     // --connect: connect at start; --text: then send this instruction
     void AutoStart(bool connect_now, const QString& first) {
         if (!connect_now && first.isEmpty()) return;
@@ -772,6 +788,7 @@ private:
         SetState("connecting");
         if (!session_->Start(&err)) {
             Log("could not connect: " + QString::fromStdString(err));
+            Log("setup check:\n" + QString::fromStdString(hd::FormatSetup(hd::CheckSetup())));
             session_.reset();
             SetState("disconnected");
             return;
@@ -934,6 +951,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "overlay: %s\n", overlay.toUtf8().constData());
     Panel panel(ov.get());
     panel.Place();
+    QTimer::singleShot(300, &panel, [&panel]() { panel.CheckSetupAtStart(); });
     panel.AutoStart(connect_now, first);
     return app.exec();
 }

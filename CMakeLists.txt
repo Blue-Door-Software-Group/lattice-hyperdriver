@@ -40,6 +40,7 @@ add_library(hd_core STATIC
   src/capture/portal_capture.cpp
   src/session/action_policy.cpp
   src/session/recorder.cpp
+  src/session/setup_check.cpp
   src/media/frame_encoder.cpp
   src/input/uinput_sink.cpp
   src/input/evdev_monitor.cpp
