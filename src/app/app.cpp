@@ -226,6 +226,7 @@ public:
         setAttribute(Qt::WA_TranslucentBackground);
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_MacAlwaysShowToolWindow);  // macOS hides tool windows of an app in the background
         anim_.setInterval(30);
         connect(&anim_, &QTimer::timeout, this, [this]() { Animate(); });
         hold_.setSingleShot(true);
@@ -560,6 +561,7 @@ public:
         setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
         setAttribute(Qt::WA_TranslucentBackground);
         setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_MacAlwaysShowToolWindow);
         setFocusPolicy(Qt::NoFocus);
         setMouseTracking(true);
         resize(kW, kH);
@@ -768,6 +770,7 @@ public:
         setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool |
                        (keyboard ? Qt::WindowFlags() : Qt::WindowDoesNotAcceptFocus));
         if (!keyboard) setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_MacAlwaysShowToolWindow);
         setAttribute(Qt::WA_TranslucentBackground);
         auto* outer = new QVBoxLayout(this);
         outer->setContentsMargins(6, 4, 6, 10);  // room for the shadow

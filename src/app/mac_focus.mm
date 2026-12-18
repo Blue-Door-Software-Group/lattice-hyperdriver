@@ -36,6 +36,8 @@ void ConfigureOverlay(unsigned long long native_view) {
     w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
                            NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
     w.hasShadow = NO;
+    // Qt makes tool windows NSPanels, which hide whenever another app is active: ours stay up
+    if ([w isKindOfClass:[NSPanel class]]) ((NSPanel*)w).hidesOnDeactivate = NO;
 }
 
 void ConfigureControl(unsigned long long native_view) {
@@ -47,6 +49,8 @@ void ConfigureControl(unsigned long long native_view) {
     w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
                            NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
     w.hasShadow = NO;
+    // Qt makes tool windows NSPanels, which hide whenever another app is active: ours stay up
+    if ([w isKindOfClass:[NSPanel class]]) ((NSPanel*)w).hidesOnDeactivate = NO;
 }
 
 }  // namespace hd::mac
