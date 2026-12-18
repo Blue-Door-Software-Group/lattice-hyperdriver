@@ -5,6 +5,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
@@ -43,6 +44,8 @@ struct ClientSession::Impl {
     static constexpr auto kMotionGrace = std::chrono::milliseconds(1500);
     // FR-C-27: the screen changed size; frames and input actions wait until the backend's new welcome
     std::atomic<bool> geometry_wait{false};
+    // the next frame goes out even if unchanged: a new backend session (start, reconnect, new screen size) needs one
+    std::atomic<bool> force_frame{true};
     // FR-C-13: the connection dropped; the endpoint redials, and after it the agent waits for the user's say-so
     std::atomic<bool> reconnect_hold{false};
     std::atomic<double> rtt_ms{-1};
@@ -54,8 +57,52 @@ struct ClientSession::Impl {
     void SendHello() {
         ep->Send(json{{"type", "hello"}, {"protocol", proto::kVersion}, {"token", o.token},
                       {"screen", {{"width", cap->Width()}, {"height", cap->Height()}}}, {"tier", "fast"},
-                      {"client", o.client_name}}
+                      {"client", o.client_name}, {"environment", Environment()}}
                      .dump());
+    }
+    // What the agent should know about this computer: system, desktop, default web browser. The model otherwise
+    // guesses (seen: Cmd+Space and "firefox" on a Linux desktop with Chromium).
+    static std::string Environment() {
+        auto read_value = [](const std::string& path, const std::string& key) {
+            std::ifstream f(path);
+            std::string l;
+            while (std::getline(f, l))
+                if (l.rfind(key + "=", 0) == 0) {
+                    std::string v = l.substr(key.size() + 1);
+                    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+                    return v;
+                }
+            return std::string();
+        };
+        std::string os = read_value("/etc/os-release", "PRETTY_NAME");
+        std::string env = "The computer runs " + (os.empty() ? std::string("Linux") : os);
+        const char* desk = std::getenv("XDG_CURRENT_DESKTOP");
+        const char* type = std::getenv("XDG_SESSION_TYPE");
+        if (desk && *desk) {
+            std::string d = desk;
+            d = d.substr(0, d.find(':'));  // "labwc:wlroots" -> "labwc"
+            env += " with the " + d + " desktop";
+            if (type && *type) env += std::string(" (") + type + ")";
+        }
+        env += ". It is Linux: keyboard shortcuts use Ctrl, not Cmd.";
+        // the default browser's name, from its desktop entry
+        std::string id;
+        if (FILE* p = popen("xdg-settings get default-web-browser 2>/dev/null", "r")) {
+            char buf[256] = {};
+            if (std::fgets(buf, sizeof(buf), p)) id = buf;
+            pclose(p);
+        }
+        while (!id.empty() && (id.back() == '\n' || id.back() == ' ')) id.pop_back();
+        if (!id.empty() && id.find('/') == std::string::npos) {
+            const char* home = std::getenv("HOME");
+            std::string name;
+            for (const std::string dir : {std::string(home ? home : "") + "/.local/share/applications",
+                                          std::string("/usr/local/share/applications"),
+                                          std::string("/usr/share/applications")})
+                if (name.empty()) name = read_value(dir + "/" + id, "Name");
+            if (!name.empty()) env += " The web browser is " + name + ".";
+        }
+        return env;
     }
     // Control goes back to the agent: Carry on, a new instruction (typed or spoken), an answer to a question, or the
     // user idle long enough. A stop (Escape twice) ends too, except for the idle case (the caller checks). For a
@@ -88,6 +135,7 @@ struct ClientSession::Impl {
         Status("disconnected");
     }
     void OnReconnected() {
+        force_frame = true;
         SendHello();
         ep->Send(json{{"type", "user"}, {"state", "override_start"}}.dump());  // the backend waits with us
         rec.Event(Us(), "reconnected", json::object());
@@ -128,7 +176,7 @@ struct ClientSession::Impl {
         const auto interval = std::chrono::duration<double>(1.0 / fps);
         Clock::time_point last_send = Clock::now() - std::chrono::seconds(1);
         uint64_t id = 0;
-        std::vector<uint8_t> jpeg;
+        std::vector<uint8_t> jpeg, last_jpeg;
         int geo_seen = cap->GeometryGeneration();
         while (!stop) {
             if (const int nw = new_w.exchange(0); nw > 0) {  // a welcome: after a screen change or a reconnect
@@ -139,6 +187,7 @@ struct ClientSession::Impl {
                     enc = std::make_unique<media::FrameEncoder>(W, H);
                 }
                 if (geometry_wait.exchange(false)) {
+                    force_frame = true;
                     Log("backend acknowledged the new screen: frames " + std::to_string(W) + "x" + std::to_string(H));
                     if (!suspended) Status("watching");
                 }
@@ -180,6 +229,11 @@ struct ClientSession::Impl {
                 Log("JPEG encode failed");
                 continue;
             }
+            // only frames that differ from the last one sent: the compositor also reports changes in our own
+            // overlay and panel, which the masks blank. Sending none tells the backend the agent's actions changed
+            // nothing ("the screen did not change"), and saves the upload.
+            if (!force_frame.exchange(false) && jpeg == last_jpeg) continue;
+            last_jpeg = jpeg;
             proto::FrameHeader fh;
             fh.frame_id = ++id;
             fh.t_capture_us = std::chrono::duration_cast<std::chrono::microseconds>(at - t0).count();
