@@ -149,7 +149,7 @@ public:
             const std::string tok = Token();
             std::string restore;
             if (!token_file_.empty()) std::getline(std::ifstream(token_file_), restore);
-            const uint32_t cursor = (cursor_modes & 2) ? 2 : 1;  // embedded, else hidden
+            const uint32_t cursor = CaptureCursor() && (cursor_modes & 2) ? 2 : 1;  // embedded, else hidden
             if (!Request(tok, &sr, err, [&](sd_bus_message* m) {
                     int q = sd_bus_message_append(m, "o", session_.c_str());
                     if (q < 0) return q;
