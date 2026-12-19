@@ -37,7 +37,7 @@ bool IsModifier(const std::string& k) {
 }  // namespace
 
 bool ActionPolicy::IsInput(const std::string& n) {
-    return n != "wait" && n != "terminate" && n != "answer" && n != "style_captions";
+    return n != "wait" && n != "terminate" && n != "answer" && n != "style_captions" && n != "zoom";
 }
 
 std::string ActionPolicy::Describe(const nlohmann::ordered_json& a) {

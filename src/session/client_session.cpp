@@ -185,6 +185,13 @@ struct ClientSession::Impl {
     // nothing to pause.
     std::atomic<bool> busy{false};
     std::atomic<bool> ui_hold{false};  // we held the agent for our own UI having the keyboard (override sent)
+    // the zoom action (look closer): the capture thread sends the screen area around a point at native pixels
+    std::atomic<bool> zoom_req{false};
+    std::atomic<int> zoom_gx{0}, zoom_gy{0};
+    std::vector<uint8_t> last_native;  // the newest captured screen (capture thread), for a zoom on a still screen
+    int last_native_stride = 0;
+    Clock::time_point frames_quiet_until{};  // after a zoom frame, briefly no screen frame (it would replace it)
+    std::unique_ptr<media::FrameEncoder> zenc;
     std::deque<std::pair<json, bool>> queued;  // (message, is pending) arriving while a confirmation is open
     std::mutex answer_mu;
     std::optional<std::pair<uint64_t, bool>> answer;
@@ -209,6 +216,7 @@ struct ClientSession::Impl {
                     W = nw;
                     H = nh;
                     enc = std::make_unique<media::FrameEncoder>(W, H);
+                    zenc.reset();
                 }
                 if (geometry_wait.exchange(false)) {
                     force_frame = true;
@@ -222,7 +230,14 @@ struct ClientSession::Impl {
             // at most fps frames per second: wait out the interval, then take the newest changed frame
             const auto due = last_send + std::chrono::duration_cast<Clock::duration>(interval);
             if (Clock::now() < due) std::this_thread::sleep_until(due);
-            const bool got = cap->Next(&px, &stride, 100, &err);
+            const bool got = cap->Next(&px, &stride, zoom_req ? 0 : 100, &err);
+            if (got) {  // keep a copy: a zoom on a still screen has no new frame to crop from
+                const size_t n = static_cast<size_t>(stride) * cap->Height();
+                if (last_native.size() != n) last_native.resize(n);
+                std::memcpy(last_native.data(), px, n);
+                last_native_stride = stride;
+            }
+            if (zoom_req.exchange(false) && !last_native.empty() && ep->Connected() && !geometry_wait) SendZoom(++id);
             if (cap->GeometryGeneration() != geo_seen) {  // the screen changed size (FR-C-27)
                 geo_seen = cap->GeometryGeneration();
                 geometry_wait = true;
@@ -241,6 +256,7 @@ struct ClientSession::Impl {
             }
             if (geometry_wait) continue;  // no frames at the old size, and none at the new one until acknowledged
             if (!ep->Connected()) continue;  // nobody to send to
+            if (Clock::now() < frames_quiet_until) continue;
             const auto at = Clock::now();
             std::vector<std::array<double, 4>> m;
             {
@@ -281,6 +297,49 @@ struct ClientSession::Impl {
         }
     }
 
+    // A closer look: the native-pixel area around the zoom point, frame-sized and inside the screen (the backend
+    // computes the same box), masked like a frame, sent with flags bit 1. Capture thread.
+    void SendZoom(uint64_t frame_id) {
+        const int sw = cap->Width(), sh = cap->Height();
+        const int cw = std::min(W, sw), ch = std::min(H, sh);
+        const int cx = static_cast<int>((zoom_gx + 0.5) / 1000.0 * sw), cy = static_cast<int>((zoom_gy + 0.5) / 1000.0 * sh);
+        const int ox = std::clamp(cx - cw / 2, 0, sw - cw), oy = std::clamp(cy - ch / 2, 0, sh - ch);
+        std::vector<std::array<double, 4>> m;
+        {
+            std::lock_guard<std::mutex> g(mask_mu);
+            m = masks;
+            m.insert(m.end(), privacy.begin(), privacy.end());
+        }
+        std::vector<std::array<double, 4>> cm;  // the masks in the crop's fractions
+        for (const auto& r : m) {
+            const double x0 = (r[0] * sw - ox) / cw, y0 = (r[1] * sh - oy) / ch;
+            const double x1 = ((r[0] + r[2]) * sw - ox) / cw, y1 = ((r[1] + r[3]) * sh - oy) / ch;
+            const double cx0 = std::max(0.0, x0), cy0 = std::max(0.0, y0), cx1 = std::min(1.0, x1), cy1 = std::min(1.0, y1);
+            if (cx1 > cx0 && cy1 > cy0) cm.push_back({cx0, cy0, cx1 - cx0, cy1 - cy0});
+        }
+        if (!zenc) zenc = std::make_unique<media::FrameEncoder>(W, H);
+        zenc->SetMasks(cm);
+        std::vector<uint8_t> jpeg;
+        const uint8_t* src = last_native.data() + static_cast<size_t>(oy) * last_native_stride + static_cast<size_t>(ox) * 4;
+        if (!zenc->Encode(src, cw, ch, last_native_stride, cap->RgbOrder(), &jpeg)) return;
+        proto::FrameHeader fh;
+        fh.frame_id = frame_id;
+        fh.flags = 2;
+        fh.t_capture_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count();
+        fh.width = static_cast<uint16_t>(W);
+        fh.height = static_cast<uint16_t>(H);
+        fh.format = proto::FrameFormat::kJpeg;
+        fh.payload_bytes = static_cast<uint32_t>(jpeg.size());
+        std::vector<uint8_t> bytes(proto::FrameHeader::kSize + jpeg.size());
+        proto::Pack(fh, bytes.data());
+        std::memcpy(bytes.data() + proto::FrameHeader::kSize, jpeg.data(), jpeg.size());
+        ep->SendFrame(std::move(bytes));
+        frames_quiet_until = Clock::now() + std::chrono::milliseconds(300);
+        rec.Event(Us(), "zoom", {{"frame", frame_id}, {"box", {ox, oy, cw, ch}}});
+        Log("zoom: sent a closer look at " + std::to_string(ox) + "," + std::to_string(oy) + " " + std::to_string(cw) +
+            "x" + std::to_string(ch));
+    }
+
     // returns the report status
     std::string Execute(const json& a, std::string* reason) {
         const std::string name = a.value("name", "");
@@ -294,14 +353,14 @@ struct ClientSession::Impl {
         };
         double fx = 0, fy = 0;
         const bool has_xy = coord(&fx, &fy);
-        if (has_xy && name != "wait") ptr_x = fx, ptr_y = fy;
+        if (has_xy && name != "wait" && name != "zoom") ptr_x = fx, ptr_y = fy;
         auto need_xy = [&]() {
             if (!has_xy) *reason = "no coordinate";
             return has_xy;
         };
         // Hyperdriver's own controls (Stop, Allow, ...) are the user's: a click there could stop the agent or
         // approve its own action
-        if (has_xy && name != "wait" && name != "mouse_move" && OnControls(fx, fy)) {
+        if (has_xy && name != "wait" && name != "mouse_move" && name != "zoom" && OnControls(fx, fy)) {
             *reason = "that spot is under Hyperdriver's own controls; click another "
                       "visible part of what you meant, or use the keyboard";
             return "refused";
@@ -355,6 +414,10 @@ struct ClientSession::Impl {
             else sink.Scroll(0, n);
         } else if (name == "wait" || name == "terminate" || name == "answer") {
             if (name == "answer" && self->on_say) self->on_say(p.value("text", ""), true);
+        } else if (name == "zoom") {  // the capture thread sends the closer look; nothing waits for it here
+            if (!need_xy()) return "refused";
+            zoom_gx = static_cast<int>(fx * 1000), zoom_gy = static_cast<int>(fy * 1000);
+            zoom_req = true;
         } else if (name == "style_captions") {
             if (self->on_style) self->on_style(p.dump());
         } else {
