@@ -42,6 +42,9 @@ struct ClientOptions {
     bool record = true;
     std::string record_root;         // "" = ~/.local/share/lattice-hyperdriver/recordings
     double record_retention_days = 7;  // older sessions are deleted at start (<= 0: keep all)
+    // and the oldest are deleted until all recordings fit in this (GB); a session stops keeping frames at half of
+    // it, or when the disk has less than 2 GB free (an idle Mac filled its disk: frames come at up to 2 MB/s)
+    double record_max_gb = 2;
     // privacy masks (FR-C-25): regions of the captured screen (fractions x, y, w, h) blacked out before a frame is
     // encoded, so they are neither sent nor recorded
     std::vector<std::array<double, 4>> privacy_masks;

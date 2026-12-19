@@ -765,8 +765,10 @@ bool ClientSession::Start(std::string* err) {
     I.privacy = I.o.privacy_masks;
     if (I.o.record) {
         const std::string root = I.o.record_root.empty() ? Recorder::DefaultRoot() : I.o.record_root;
-        const int pruned = Recorder::Prune(root, I.o.record_retention_days);
+        const uint64_t cap = I.o.record_max_gb > 0 ? static_cast<uint64_t>(I.o.record_max_gb * (1ULL << 30)) : 0;
+        const int pruned = Recorder::Prune(root, I.o.record_retention_days, cap);
         std::string rerr;
+        I.rec.SetFrameLimits(cap / 2, 2ULL << 30);
         if (I.rec.Open(root, &rerr)) {
             I.Log("recording to " + I.rec.Dir() + (pruned ? " (" + std::to_string(pruned) + " old session(s) removed)" : ""));
             I.rec.Event(0, "session", {{"client", I.o.client_name}, {"server", I.o.host},
