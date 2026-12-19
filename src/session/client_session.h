@@ -34,6 +34,7 @@ struct ClientOptions {
     // adjust the system's microphone input volume between utterances: down when speech clipped, up when it was too
     // quiet (the default input only)
     bool auto_mic_level = true;
+    int pause_ms = 900;  // listening (the Mic button): silence that ends a sentence
     std::string client_name = "hyperdriver-client";
     PolicyConfig policy;           // limits, confirm-before-act categories, window deny list (D9)
     double confirm_timeout_s = 60; // an unanswered confirmation is declined after this long
@@ -79,6 +80,14 @@ public:
     bool StartAudioFile(const std::string& path, std::string* err);
     void StopMic();
     [[nodiscard]] bool MicOn() const;
+    // Listening (the Mic button, until it is clicked again): the default microphone through the voice gate; only
+    // speech is sent and each pause ends a sentence, while the agent works or waits. StopListening ends a sentence in
+    // progress. Push-to-talk is separate (StartMic while the key is held); while listening, holding it forces speech
+    // and releasing it ends the sentence.
+    // test_wav (tests): a 16 kHz mono WAV played at real time instead of the microphone, through the same gate
+    bool StartListening(std::string* err, const std::string& test_wav = "");
+    void StopListening();
+    [[nodiscard]] bool Listening() const;
     // After an override (the user took control) or a stop: hand control back to the agent ("carry on", FR-C-51).
     // SendText does this too: a new instruction is the user's say-so. For 1.5 s after control goes back, pointer
     // motion alone does not take it again (the hand leaving the panel); a click, the wheel or a key still does.

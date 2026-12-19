@@ -12,6 +12,7 @@
 
 #include "audio/audio_source.h"
 #include "audio/mic_level.h"
+#include "audio/voice_gate.h"
 #include "capture/focus_watcher.h"
 #include "capture/screen_source.h"
 #include "input/focused_field.h"
@@ -109,6 +110,8 @@ struct ClientSession::Impl {
     std::unique_ptr<audio::AudioSource> mic;
     // automatic microphone level (ClientOptions::auto_mic_level): the real microphone's utterances only
     std::atomic<bool> mic_is_device{false};
+    std::unique_ptr<audio::VoiceGate> gate;  // always listening: only speech goes out
+    std::atomic<bool> level_due{false};      // a spoken segment ended: judge the level (control loop, not audio)
     audio::MicLevel mic_level;
     std::mutex level_mu;
     std::unique_ptr<audio::SystemMicVolume> sysvol;
@@ -539,7 +542,8 @@ struct ClientSession::Impl {
             }
             PumpConfirm();
             // the Mic button keeps listening: judge the level every 10 s of audio
-            if (mic_is_device && mic_level.Samples() >= 160000) AdjustMicLevel();
+            if (level_due.exchange(false)) AdjustMicLevel();
+            if (mic_is_device && !gate && mic_level.Samples() >= 160000) AdjustMicLevel();
             // auto resume after an override once the user has been idle
             if (suspended && !killed && !ui_focused && !reconnect_hold && o.auto_resume_s > 0 &&
                 Clock::now() - mon.LastInput() > std::chrono::duration<double>(o.auto_resume_s))
@@ -603,6 +607,15 @@ bool ClientSession::Start(std::string* err) {
         I.mon.SetPushToTalkKey(code);
         I.mon.on_ptt = [&I, this](bool down) {  // monitor thread
             std::string e;
+            {  // always listening: the key forces speech while held and ends the sentence on release
+                std::lock_guard<std::mutex> g(I.mic_mu);
+                if (I.gate) {
+                    I.gate->SetForced(down);
+                    I.rec.Event(I.Us(), "ptt", {{"down", down}, {"listening", true}});
+                    if (on_ptt) on_ptt(down);
+                    return;
+                }
+            }
             if (down) {
                 if (!StartMic("", &e)) I.Log("microphone: " + e);
                 I.rec.Event(I.Us(), "ptt", {{"down", true}});
@@ -702,7 +715,65 @@ bool ClientSession::StartAudioFile(const std::string& path, std::string* err) {
     return true;
 }
 
+bool ClientSession::StartListening(std::string* err, const std::string& test_wav) {
+    Impl* I = impl_.get();
+    std::lock_guard<std::mutex> g(I->mic_mu);
+    if (I->mic) return I->gate != nullptr;
+    if (!I->ep) {
+        *err = "not connected";
+        return false;
+    }
+    auto* ep = I->ep.get();
+    audio::VoiceGate::Options vo;
+    vo.pause_ms = I->o.pause_ms;
+    I->gate = std::make_unique<audio::VoiceGate>(
+        vo,
+        [ep, I](const int16_t* x, size_t n) {  // speech only
+            ep->SendAudio(x, n);
+            I->mic_level.Feed(x, n);
+        },
+        [ep, I]() {  // a pause: the sentence is over
+            ep->EndAudio();
+            I->level_due = true;
+        });
+    I->mic_level.End();
+    audio::VoiceGate* gate = I->gate.get();
+    auto m = test_wav.empty() ? audio::MakeMicrophone("") : audio::MakeWavSource(test_wav, [gate]() { gate->Flush(); });
+    if (!m->Start([gate](const int16_t* x, size_t n) { gate->Feed(x, n); }, err)) {
+        I->gate.reset();
+        return false;
+    }
+    I->mic = std::move(m);
+    I->Log("listening (only speech is sent; a pause ends a sentence)");
+    return true;
+}
+
+void ClientSession::StopListening() {
+    std::unique_ptr<audio::AudioSource> m;
+    std::unique_ptr<audio::VoiceGate> gate;
+    {
+        std::lock_guard<std::mutex> g(impl_->mic_mu);
+        if (!impl_->gate) return;
+        m = std::move(impl_->mic);
+        gate = std::move(impl_->gate);
+    }
+    if (m) m->Stop();
+    gate->Flush();
+    const auto st = gate->GetStats();
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "stopped listening: %llu of %llu frames sent (speech), %llu sentence(s), noise floor %.0f dBFS",
+                  static_cast<unsigned long long>(st.sent), static_cast<unsigned long long>(st.frames),
+                  static_cast<unsigned long long>(st.segments), st.floor_db);
+    impl_->Log(buf);
+}
+
+bool ClientSession::Listening() const {
+    std::lock_guard<std::mutex> g(impl_->mic_mu);
+    return impl_->gate != nullptr;
+}
+
 void ClientSession::StopMic() {
+    if (Listening()) return StopListening();
     std::unique_ptr<audio::AudioSource> m;
     {
         std::lock_guard<std::mutex> g(impl_->mic_mu);
@@ -801,6 +872,7 @@ void ClientSession::SendText(const std::string& text) {
 void ClientSession::Stop() {
     Impl& I = *impl_;
     if (!running_.exchange(false)) return;
+    StopListening();
     StopMic();
     I.stop = true;  // the control thread ends; then answer what it left open
     if (I.ctl_th.joinable()) I.ctl_th.join();

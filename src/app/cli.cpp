@@ -8,6 +8,8 @@
 //                   [--no-record] [--record-dir DIR] [--retention-days 7] [--mask X,Y,W,H]...
 // --check: report what this computer still needs (uinput, input group, capture, microphone) and exit
 // --ptt KEY: push-to-talk, the microphone streams while KEY is held (rightctrl, rightalt, f9-f12, scrolllock, pause)
+// --mic: listen like the Mic button (only speech is sent, a pause ends a sentence); with --audio-file the file is
+//        played through the same path instead of the microphone
 // --no-auto-mic-level: leave the system microphone volume alone (default: adjusted between sentences)
 // --mask: a privacy mask, fractions of the screen (0..1), blacked out before frames are sent or recorded.
 // On stdin: an instruction, "c" (carry on after an override or a reconnect), or y / n for a confirmation.
@@ -129,9 +131,9 @@ int main(int argc, char** argv) {
     if (!o.policy.deny_windows.empty() && !s.FocusKnown())
         std::fprintf(stderr, "warning: this compositor does not say which window has focus; --deny-window is not enforced\n");
     if (!first.empty()) s.SendText(first);
-    if (mic && !s.StartMic("", &err)) std::fprintf(stderr, "microphone: %s\n", err.c_str());
+    if (mic && !s.StartListening(&err, audio_file)) std::fprintf(stderr, "listening: %s\n", err.c_str());
     std::thread audio_starter;
-    if (!audio_file.empty())
+    if (!audio_file.empty() && !mic)
         audio_starter = std::thread([&]() {  // after a delay (the first frames go out first)
             std::this_thread::sleep_for(std::chrono::duration<double>(audio_delay));
             std::string e;
