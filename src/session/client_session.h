@@ -36,6 +36,9 @@ struct ClientOptions {
     bool auto_mic_level = true;
     int pause_ms = 900;  // listening (the Mic button): silence that ends a sentence
     std::string client_name = "hyperdriver-client";
+    // what the agent should know about this client's own UI on the screen (masked out of its frames), added to the description of
+    // the computer it gets at the start ("" none)
+    std::string own_ui;
     PolicyConfig policy;           // limits, confirm-before-act categories, window deny list (D9)
     double confirm_timeout_s = 60; // an unanswered confirmation is declined after this long
     // diagnostics recording (FR-C-70): frames as sent + events, local only; on by default
