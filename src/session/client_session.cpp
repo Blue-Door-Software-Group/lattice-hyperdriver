@@ -64,7 +64,7 @@ struct ClientSession::Impl {
     void SendHello() {
         ep->Send(json{{"type", "hello"}, {"protocol", proto::kVersion}, {"token", o.token},
                       {"screen", {{"width", cap->Width()}, {"height", cap->Height()}}}, {"tier", "fast"},
-                      {"client", o.client_name}, {"environment", DescribeComputer()}}
+                      {"client", o.client_name}, {"environment", DescribeComputer() + (o.own_ui.empty() ? "" : " " + o.own_ui)}}
                      .dump());
     }
     // Control goes back to the agent: Carry on, a new instruction (typed or spoken), an answer to a question, or the
@@ -773,7 +773,10 @@ bool ClientSession::Start(std::string* err) {
             I.Log("recording to " + I.rec.Dir() + (pruned ? " (" + std::to_string(pruned) + " old session(s) removed)" : ""));
             I.rec.Event(0, "session", {{"client", I.o.client_name}, {"server", I.o.host},
                                        {"screen", {I.cap->Width(), I.cap->Height()}}, {"frames", {I.W, I.H}},
-                                       {"fps", I.fps}, {"privacy_masks", I.privacy}});
+                                       {"fps", I.fps}, {"privacy_masks", I.privacy},
+                                       // the wall clock at t_us 0 (Unix microseconds): lines the recording up with other logs
+                                       {"t0_wall_us", std::chrono::duration_cast<std::chrono::microseconds>(
+                                                          std::chrono::system_clock::now().time_since_epoch()).count() - I.Us()}});
         } else {
             I.Log("recording off: " + rerr);
         }

@@ -1219,6 +1219,12 @@ private:
         o.output = settings_.output.toStdString();
         o.auto_resume_s = settings_.auto_resume_s;
         o.client_name = "hyperdriver-app";
+        // the badge and its cards (compact), or the panel: masked out of the frames as plain grey, so without a word the agent takes the
+        // box for part of the app under it (seen: a game's "restart button", clicked again and again)
+        o.own_ui = compact_ ? "This assistant's own controls sit at the top centre of the screen, over the apps; in your view they are a "
+                              "plain grey box (cards may open under it). They are not part of any app and cannot be clicked."
+                            : "This assistant's own window shows in your view as a plain grey box. It is not part of any app and "
+                              "cannot be clicked.";
         o.policy = settings_.Policy();
         o.record = settings_.record;
         o.record_retention_days = settings_.retention_days;
