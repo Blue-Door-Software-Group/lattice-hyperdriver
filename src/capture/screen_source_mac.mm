@@ -91,7 +91,7 @@ public:
         cfg.width = static_cast<size_t>(w_);
         cfg.height = static_cast<size_t>(h_);
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-        cfg.showsCursor = YES;
+        cfg.showsCursor = CaptureCursor() ? YES : NO;
         cfg.minimumFrameInterval = CMTimeMake(1, 30);  // the client paces itself (fps); this only bounds the work
         cfg.queueDepth = 3;
         out_ = [[HDStreamOutput alloc] init];

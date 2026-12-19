@@ -4,6 +4,8 @@
 //   fake_user esc2            Escape twice within 400 ms (the kill switch)
 //   fake_user key NAME        press and release one key (evdev code number)
 //   fake_user hold CODE SECS  hold one key down for SECS seconds (push-to-talk)
+//   fake_user type TEXT       type TEXT (US layout: letters, digits, space, .,'?!-) and press Enter
+#include <cctype>
 #include <fcntl.h>
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
@@ -27,7 +29,7 @@ static void Ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(m
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: fake_user move N | esc2 | key CODE | hold CODE SECS\n");
+        std::fprintf(stderr, "usage: fake_user move N | esc2 | key CODE | hold CODE SECS | type TEXT\n");
         return 2;
     }
     const int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
@@ -68,6 +70,40 @@ int main(int argc, char** argv) {
         const int code = argc > 2 ? std::atoi(argv[2]) : KEY_A;
         Emit(fd, EV_KEY, code, 1), Sync(fd);
         Emit(fd, EV_KEY, code, 0), Sync(fd);
+    } else if (cmd == "type") {
+        static const char kRow1[] = "qwertyuiop", kRow2[] = "asdfghjkl", kRow3[] = "zxcvbnm";
+        auto code_of = [](char c, bool* shift) -> int {
+            *shift = std::isupper(static_cast<unsigned char>(c)) || c == '?' || c == '!';
+            const char l = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            for (int i = 0; kRow1[i]; ++i) if (kRow1[i] == l) return KEY_Q + i;
+            for (int i = 0; kRow2[i]; ++i) if (kRow2[i] == l) return KEY_A + i;
+            for (int i = 0; kRow3[i]; ++i) if (kRow3[i] == l) return KEY_Z + i;
+            if (l >= '1' && l <= '9') return KEY_1 + (l - '1');
+            switch (c) {
+                case '0': return KEY_0;
+                case ' ': return KEY_SPACE;
+                case '.': return KEY_DOT;
+                case ',': return KEY_COMMA;
+                case '\'': return KEY_APOSTROPHE;
+                case '-': return KEY_MINUS;
+                case '?': return KEY_SLASH;
+                case '!': return KEY_1;
+                default: return -1;
+            }
+        };
+        const std::string text = argc > 2 ? argv[2] : "";
+        for (char c : text) {
+            bool shift = false;
+            const int code = code_of(c, &shift);
+            if (code < 0) continue;
+            if (shift) Emit(fd, EV_KEY, KEY_LEFTSHIFT, 1), Sync(fd);
+            Emit(fd, EV_KEY, code, 1), Sync(fd);
+            Emit(fd, EV_KEY, code, 0), Sync(fd);
+            if (shift) Emit(fd, EV_KEY, KEY_LEFTSHIFT, 0), Sync(fd);
+            Ms(8);
+        }
+        Emit(fd, EV_KEY, KEY_ENTER, 1), Sync(fd);
+        Emit(fd, EV_KEY, KEY_ENTER, 0), Sync(fd);
     } else if (cmd == "hold") {
         const int code = argc > 2 ? std::atoi(argv[2]) : KEY_RIGHTCTRL;
         const double secs = argc > 3 ? std::atof(argv[3]) : 1.0;

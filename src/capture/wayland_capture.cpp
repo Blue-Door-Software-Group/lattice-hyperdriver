@@ -186,7 +186,7 @@ bool WaylandCapture::Open(const std::string& want, std::string* err) {
     }
     I.source = ext_output_image_capture_source_manager_v1_create_source(I.source_mgr, out);
     I.session = ext_image_copy_capture_manager_v1_create_session(
-        I.copy_mgr, I.source, EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
+        I.copy_mgr, I.source, CaptureCursor() ? EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS : 0);
     ext_image_copy_capture_session_v1_add_listener(I.session, &kSession, &I);
     while (!I.constraints_done && !I.stopped)
         if (!I.Dispatch(2000)) {

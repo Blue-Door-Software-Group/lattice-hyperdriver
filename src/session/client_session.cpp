@@ -78,7 +78,17 @@ struct ClientSession::Impl {
         if (!was_suspended && !was_killed) return;
         rec.Event(Us(), "override", {{"state", "end"}, {"why", why}});
         Log(why + ": the agent has control again");
-        Status("watching");
+        Status(confirm_open ? "confirming" : "watching");  // a question still open keeps the agent at it
+    }
+
+    // Stop the task (Escape twice, or the Stop button): drop what is in flight; a new instruction hands control back
+    void Kill(const std::string& how) {
+        killed = true;  // an action in progress stops at its next step
+        sink.ReleaseAll();
+        if (ep) ep->Send(json{{"type", "user"}, {"state", "kill"}}.dump());
+        rec.Event(Us(), "kill", {{"how", how}});
+        Log(how + ": stopped");
+        Status("stopped");
     }
 
     void OnLost() {
@@ -86,11 +96,14 @@ struct ClientSession::Impl {
             std::lock_guard<std::mutex> g(exec_mu);
             sink.ReleaseAll();  // nothing stays held while nobody can tell us to let go
         }
-        suspended = true;
-        reconnect_hold = true;
+        // a task in progress is held until the user says so after the reconnect; with none there is nothing to hold
+        held_task = busy || confirm_open;
+        suspended = held_task;
+        reconnect_hold = held_task;
         if (open) {  // the question is moot: the backend that asked is gone
             if (self->on_confirm) self->on_confirm(open->id, ActionPolicy::Describe(open->msg), "connection lost", false);
             open.reset();
+            confirm_open = false;
             queued.clear();
         }
         rec.Event(Us(), "disconnected", json::object());
@@ -100,11 +113,17 @@ struct ClientSession::Impl {
     void OnReconnected() {
         force_frame = true;
         SendHello();
+        rec.Event(Us(), "reconnected", {{"held", held_task}});
+        if (!held_task) {
+            Log("reconnected");
+            Status("watching");
+            return;
+        }
         ep->Send(json{{"type", "user"}, {"state", "override_start"}}.dump());  // the backend waits with us
-        rec.Event(Us(), "reconnected", json::object());
         Log("reconnected: the agent waits until you say carry on or give a new instruction");
         Status("paused");
     }
+    bool held_task = false;  // OnLost: a task was going on (control thread)
     std::atomic<int> new_w{0}, new_h{0};  // the frame size from that welcome (capture thread applies it)
     std::mutex mask_mu, mic_mu;
     std::unique_ptr<audio::AudioSource> mic;
@@ -138,6 +157,13 @@ struct ClientSession::Impl {
         rec.Event(Us(), "mic_level", {{"from", v}, {"to", nv}, {"db", d.db}, {"why", d.why}});
     }
     std::vector<std::array<double, 4>> masks, privacy;
+    std::vector<std::array<double, 4>> controls;  // the client's own buttons: the agent never clicks there (mask_mu)
+    bool OnControls(double fx, double fy) {
+        std::lock_guard<std::mutex> g(mask_mu);
+        for (const auto& r : controls)
+            if (fx >= r[0] && fx < r[0] + r[2] && fy >= r[1] && fy < r[1] + r[3]) return true;
+        return false;
+    }
     Recorder rec;
     int64_t Us() const { return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count(); }
     std::mutex exec_mu;  // one action at a time; override waits for it
@@ -152,7 +178,20 @@ struct ClientSession::Impl {
         Clock::time_point at;
         uint64_t focus;  // the window that had focus when it was asked: focused again before an approved action runs
     };
-    std::optional<Open> open;
+    std::optional<Open> open;  // control thread only
+    std::atomic<bool> confirm_open{false};  // open, for other threads
+    // the agent is on a task (the backend's state: acting / waiting / thinking / confirming, or words just sent):
+    // only then does the user's own mouse or keyboard take control from it. Idle or just listening, there is
+    // nothing to pause.
+    std::atomic<bool> busy{false};
+    std::atomic<bool> ui_hold{false};  // we held the agent for our own UI having the keyboard (override sent)
+    // the zoom action (look closer): the capture thread sends the screen area around a point at native pixels
+    std::atomic<bool> zoom_req{false};
+    std::atomic<int> zoom_gx{0}, zoom_gy{0};
+    std::vector<uint8_t> last_native;  // the newest captured screen (capture thread), for a zoom on a still screen
+    int last_native_stride = 0;
+    Clock::time_point frames_quiet_until{};  // after a zoom frame, briefly no screen frame (it would replace it)
+    std::unique_ptr<media::FrameEncoder> zenc;
     std::deque<std::pair<json, bool>> queued;  // (message, is pending) arriving while a confirmation is open
     std::mutex answer_mu;
     std::optional<std::pair<uint64_t, bool>> answer;
@@ -177,6 +216,7 @@ struct ClientSession::Impl {
                     W = nw;
                     H = nh;
                     enc = std::make_unique<media::FrameEncoder>(W, H);
+                    zenc.reset();
                 }
                 if (geometry_wait.exchange(false)) {
                     force_frame = true;
@@ -190,7 +230,14 @@ struct ClientSession::Impl {
             // at most fps frames per second: wait out the interval, then take the newest changed frame
             const auto due = last_send + std::chrono::duration_cast<Clock::duration>(interval);
             if (Clock::now() < due) std::this_thread::sleep_until(due);
-            const bool got = cap->Next(&px, &stride, 100, &err);
+            const bool got = cap->Next(&px, &stride, zoom_req ? 0 : 100, &err);
+            if (got) {  // keep a copy: a zoom on a still screen has no new frame to crop from
+                const size_t n = static_cast<size_t>(stride) * cap->Height();
+                if (last_native.size() != n) last_native.resize(n);
+                std::memcpy(last_native.data(), px, n);
+                last_native_stride = stride;
+            }
+            if (zoom_req.exchange(false) && !last_native.empty() && ep->Connected() && !geometry_wait) SendZoom(++id);
             if (cap->GeometryGeneration() != geo_seen) {  // the screen changed size (FR-C-27)
                 geo_seen = cap->GeometryGeneration();
                 geometry_wait = true;
@@ -209,6 +256,7 @@ struct ClientSession::Impl {
             }
             if (geometry_wait) continue;  // no frames at the old size, and none at the new one until acknowledged
             if (!ep->Connected()) continue;  // nobody to send to
+            if (Clock::now() < frames_quiet_until) continue;
             const auto at = Clock::now();
             std::vector<std::array<double, 4>> m;
             {
@@ -249,6 +297,49 @@ struct ClientSession::Impl {
         }
     }
 
+    // A closer look: the native-pixel area around the zoom point, frame-sized and inside the screen (the backend
+    // computes the same box), masked like a frame, sent with flags bit 1. Capture thread.
+    void SendZoom(uint64_t frame_id) {
+        const int sw = cap->Width(), sh = cap->Height();
+        const int cw = std::min(W, sw), ch = std::min(H, sh);
+        const int cx = static_cast<int>((zoom_gx + 0.5) / 1000.0 * sw), cy = static_cast<int>((zoom_gy + 0.5) / 1000.0 * sh);
+        const int ox = std::clamp(cx - cw / 2, 0, sw - cw), oy = std::clamp(cy - ch / 2, 0, sh - ch);
+        std::vector<std::array<double, 4>> m;
+        {
+            std::lock_guard<std::mutex> g(mask_mu);
+            m = masks;
+            m.insert(m.end(), privacy.begin(), privacy.end());
+        }
+        std::vector<std::array<double, 4>> cm;  // the masks in the crop's fractions
+        for (const auto& r : m) {
+            const double x0 = (r[0] * sw - ox) / cw, y0 = (r[1] * sh - oy) / ch;
+            const double x1 = ((r[0] + r[2]) * sw - ox) / cw, y1 = ((r[1] + r[3]) * sh - oy) / ch;
+            const double cx0 = std::max(0.0, x0), cy0 = std::max(0.0, y0), cx1 = std::min(1.0, x1), cy1 = std::min(1.0, y1);
+            if (cx1 > cx0 && cy1 > cy0) cm.push_back({cx0, cy0, cx1 - cx0, cy1 - cy0});
+        }
+        if (!zenc) zenc = std::make_unique<media::FrameEncoder>(W, H);
+        zenc->SetMasks(cm);
+        std::vector<uint8_t> jpeg;
+        const uint8_t* src = last_native.data() + static_cast<size_t>(oy) * last_native_stride + static_cast<size_t>(ox) * 4;
+        if (!zenc->Encode(src, cw, ch, last_native_stride, cap->RgbOrder(), &jpeg)) return;
+        proto::FrameHeader fh;
+        fh.frame_id = frame_id;
+        fh.flags = 2;
+        fh.t_capture_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count();
+        fh.width = static_cast<uint16_t>(W);
+        fh.height = static_cast<uint16_t>(H);
+        fh.format = proto::FrameFormat::kJpeg;
+        fh.payload_bytes = static_cast<uint32_t>(jpeg.size());
+        std::vector<uint8_t> bytes(proto::FrameHeader::kSize + jpeg.size());
+        proto::Pack(fh, bytes.data());
+        std::memcpy(bytes.data() + proto::FrameHeader::kSize, jpeg.data(), jpeg.size());
+        ep->SendFrame(std::move(bytes));
+        frames_quiet_until = Clock::now() + std::chrono::milliseconds(300);
+        rec.Event(Us(), "zoom", {{"frame", frame_id}, {"box", {ox, oy, cw, ch}}});
+        Log("zoom: sent a closer look at " + std::to_string(ox) + "," + std::to_string(oy) + " " + std::to_string(cw) +
+            "x" + std::to_string(ch));
+    }
+
     // returns the report status
     std::string Execute(const json& a, std::string* reason) {
         const std::string name = a.value("name", "");
@@ -262,11 +353,18 @@ struct ClientSession::Impl {
         };
         double fx = 0, fy = 0;
         const bool has_xy = coord(&fx, &fy);
-        if (has_xy && name != "wait") ptr_x = fx, ptr_y = fy;
+        if (has_xy && name != "wait" && name != "zoom") ptr_x = fx, ptr_y = fy;
         auto need_xy = [&]() {
             if (!has_xy) *reason = "no coordinate";
             return has_xy;
         };
+        // Hyperdriver's own controls (Stop, Allow, ...) are the user's: a click there could stop the agent or
+        // approve its own action
+        if (has_xy && name != "wait" && name != "mouse_move" && name != "zoom" && OnControls(fx, fy)) {
+            *reason = "that spot is under Hyperdriver's own controls; click another "
+                      "visible part of what you meant, or use the keyboard";
+            return "refused";
+        }
         if (name == "left_click" || name == "right_click" || name == "middle_click" || name == "double_click" ||
             name == "triple_click") {
             if (!need_xy()) return "refused";
@@ -316,6 +414,12 @@ struct ClientSession::Impl {
             else sink.Scroll(0, n);
         } else if (name == "wait" || name == "terminate" || name == "answer") {
             if (name == "answer" && self->on_say) self->on_say(p.value("text", ""), true);
+        } else if (name == "zoom") {  // the capture thread sends the closer look; nothing waits for it here
+            if (!need_xy()) return "refused";
+            zoom_gx = static_cast<int>(fx * 1000), zoom_gy = static_cast<int>(fy * 1000);
+            zoom_req = true;
+        } else if (name == "style_captions") {
+            if (self->on_style) self->on_style(p.dump());
         } else {
             *reason = "unknown action";
             return "refused";
@@ -344,6 +448,7 @@ struct ClientSession::Impl {
     void OpenConfirm(const json& j, const std::string& reason) {
         const uint64_t id = j.value("id", 0ULL);
         open = Open{j, id, Clock::now(), focus.FocusedToken()};
+        confirm_open = true;
         Log("waiting for the user to approve: " + ActionPolicy::Describe(j) + " (" + reason + ")");
         rec.Event(Us(), "confirm_open", {{"id", id}, {"what", ActionPolicy::Describe(j)}, {"reason", reason}});
         Status("confirming");
@@ -403,6 +508,7 @@ struct ClientSession::Impl {
     void CloseConfirm(bool approved, const std::string& why) {
         Open o = *open;
         open.reset();
+        confirm_open = false;
         if (self->on_confirm) self->on_confirm(o.id, ActionPolicy::Describe(o.msg), why, false);
         rec.Event(Us(), "confirm_close", {{"id", o.id}, {"approved", approved}, {"why", why}});
         std::deque<std::pair<json, bool>> rest;
@@ -506,12 +612,15 @@ struct ClientSession::Impl {
                     if (self->on_transcript) self->on_transcript(j.value("text", ""), j.value("final", false));
                     // a spoken instruction, like a typed one, hands control back (the backend kept the words)
                     if (j.value("final", false) && !j.value("text", std::string()).empty()) {
+                        busy = true;
                         reconnect_hold = false;  // a new instruction is the say-so after a reconnect too
                         HandBack("you spoke");
                     }
                     if (j.value("final", false)) rec.Event(Us(), "heard", {{"text", j.value("text", "")}});
                 } else if (t == "status") {
                     const std::string st = j.value("state", "");
+                    if (st != "paused")  // (paused is our own hold echoed: the task is still on)
+                        busy = st == "acting" || st == "waiting" || st == "thinking" || st == "confirming";
                     if (!suspended || st == "paused" || st == "stopped") Status(st);  // while we hold, we show paused
                     rec.Event(Us(), "status", {{"state", j.value("state", "")}, {"detail", j.value("detail", "")}});
                 } else if (t == "welcome") {  // after a geometry change: the frame size for the new screen
@@ -579,6 +688,7 @@ bool ClientSession::Start(std::string* err) {
     I.mon.on_input = [&I](Clock::time_point now, input::InputMonitor::Kind k) {
         using K = input::InputMonitor::Kind;
         if (I.suspended || I.killed) return;
+        if (!I.busy && !I.confirm_open) return;  // no task: the user is just using their computer
         if (k != K::kKey && I.pointer_over_ui) return;  // the user is using the panel, not the desktop
         if (k == K::kKey && I.ui_focused) return;        // typing into the panel (which already holds the agent)
         if (k == K::kMotion && now.time_since_epoch().count() < I.motion_grace_until) return;
@@ -590,14 +700,7 @@ bool ClientSession::Start(std::string* err) {
         I.Log("physical input: the user has control");
         I.Status("paused");
     };
-    I.mon.on_kill = [&I]() {
-        I.killed = true;
-        I.sink.ReleaseAll();
-        if (I.ep) I.ep->Send(json{{"type", "user"}, {"state", "kill"}}.dump());
-        I.rec.Event(I.Us(), "kill", json::object());
-        I.Log("Escape twice: stopped");
-        I.Status("stopped");
-    };
+    I.mon.on_kill = [&I]() { I.Kill("Escape twice"); };
     if (!I.o.ptt_key.empty()) {
         const int code = input::InputMonitor::KeyCode(I.o.ptt_key);
         if (code < 0) {
@@ -662,8 +765,10 @@ bool ClientSession::Start(std::string* err) {
     I.privacy = I.o.privacy_masks;
     if (I.o.record) {
         const std::string root = I.o.record_root.empty() ? Recorder::DefaultRoot() : I.o.record_root;
-        const int pruned = Recorder::Prune(root, I.o.record_retention_days);
+        const uint64_t cap = I.o.record_max_gb > 0 ? static_cast<uint64_t>(I.o.record_max_gb * (1ULL << 30)) : 0;
+        const int pruned = Recorder::Prune(root, I.o.record_retention_days, cap);
         std::string rerr;
+        I.rec.SetFrameLimits(cap / 2, 2ULL << 30);
         if (I.rec.Open(root, &rerr)) {
             I.Log("recording to " + I.rec.Dir() + (pruned ? " (" + std::to_string(pruned) + " old session(s) removed)" : ""));
             I.rec.Event(0, "session", {{"client", I.o.client_name}, {"server", I.o.host},
@@ -824,6 +929,11 @@ void ClientSession::SetMasks(std::vector<std::array<double, 4>> m) {
     impl_->masks = std::move(m);
 }
 
+void ClientSession::SetControlRects(std::vector<std::array<double, 4>> r) {
+    std::lock_guard<std::mutex> g(impl_->mask_mu);
+    impl_->controls = std::move(r);
+}
+
 void ClientSession::Confirm(uint64_t id, bool approve) {
     std::lock_guard<std::mutex> g(impl_->answer_mu);
     impl_->answer = std::make_pair(id, approve);
@@ -837,8 +947,12 @@ void ClientSession::SetPolicy(PolicyConfig p) {
 void ClientSession::SetUiFocused(bool f) {
     Impl& I = *impl_;
     if (I.ui_focused.exchange(f) == f || !I.ep || I.killed) return;
-    // the user is in the client's own UI: the agent pauses as for an override (unless one is already going on)
+    // the user is in the client's own UI: the agent pauses as for an override (unless one is already going on).
+    // Without a task there is nothing to pause (Execute still refuses input actions while our UI has the keyboard).
     if (I.suspended) return;
+    if (f && !I.busy && !I.confirm_open) return;
+    if (!f && !I.ui_hold.exchange(false)) return;
+    if (f) I.ui_hold = true;
     I.ep->Send(json{{"type", "user"}, {"state", f ? "override_start" : "override_end"}}.dump());
     // say so: otherwise the panel reads "watching" while the agent is held
     I.Log(f ? "the agent waits while a Hyperdriver window has the keyboard" : "the agent has control again");
@@ -863,10 +977,15 @@ void ClientSession::SendText(const std::string& text) {
         std::lock_guard<std::mutex> g(impl_->text_mu);
         impl_->last_text = text;
     }
+    impl_->busy = true;  // a task starts (the backend's state follows)
     impl_->reconnect_hold = false;  // a new instruction is the say-so (and replaces the old task)
     impl_->rec.Event(impl_->Us(), "user_text", {{"text", text}});
     if (impl_->ep) impl_->ep->Send(json{{"type", "text"}, {"text", text}}.dump());
     impl_->HandBack("new instruction");  // giving the agent a task hands it control (also after a stop)
+}
+
+void ClientSession::Halt() {
+    if (running_) impl_->Kill("Stop button");
 }
 
 void ClientSession::Stop() {

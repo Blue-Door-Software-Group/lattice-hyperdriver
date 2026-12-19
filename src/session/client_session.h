@@ -42,6 +42,9 @@ struct ClientOptions {
     bool record = true;
     std::string record_root;         // "" = ~/.local/share/lattice-hyperdriver/recordings
     double record_retention_days = 7;  // older sessions are deleted at start (<= 0: keep all)
+    // and the oldest are deleted until all recordings fit in this (GB); a session stops keeping frames at half of
+    // it, or when the disk has less than 2 GB free (an idle Mac filled its disk: frames come at up to 2 MB/s)
+    double record_max_gb = 2;
     // privacy masks (FR-C-25): regions of the captured screen (fractions x, y, w, h) blacked out before a frame is
     // encoded, so they are neither sent nor recorded
     std::vector<std::array<double, 4>> privacy_masks;
@@ -69,6 +72,9 @@ public:
     // confirm-before-act: an action waits for the user's approval (open), or the question is over (!open: answered,
     // timed out or stopped). Answer with Confirm(id, approve).
     std::function<void(uint64_t id, const std::string& what, const std::string& reason, bool open)> on_confirm;
+    // the agent restyles its captions (the style_captions action, when the user asked): its params as JSON
+    // {"text_color", "background", "size", "position"}; "same" / size 0 keeps a setting, "default" restores it
+    std::function<void(const std::string& params_json)> on_style;
 
     explicit ClientSession(ClientOptions o);
     ~ClientSession();
@@ -100,6 +106,8 @@ public:
     // Regions of the captured output (fractions 0..1: x, y, w, h) blanked in every frame before it is sent: the
     // client's own overlay, so the model never reads it (FR-C-26).
     void SetMasks(std::vector<std::array<double, 4>> masks);
+    // Where the client's own buttons are (fractions, as SetMasks): the agent's clicks there are refused.
+    void SetControlRects(std::vector<std::array<double, 4>> rects);
     void SetPrivacyMasks(std::vector<std::array<double, 4>> masks);  // replaces ClientOptions::privacy_masks
     [[nodiscard]] std::string RecordingDir() const;  // "" when not recording
     // FR-C-12: round trip to the backend from the heartbeat (ms; < 0 before the first pong), and whether connected
@@ -114,6 +122,8 @@ public:
     void SetUiFocused(bool focused);
     // whether the window deny list can be enforced here (the compositor tells which window has focus)
     [[nodiscard]] bool FocusKnown() const;
+    // Stop the agent's task and stay connected (as Escape twice does): it watches until the next instruction.
+    void Halt();
     void Stop();                   // bye, release inputs, join
     [[nodiscard]] bool Running() const { return running_.load(); }
     [[nodiscard]] const ClientStats& Stats() const { return stats_; }

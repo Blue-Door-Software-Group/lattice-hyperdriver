@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdlib>
+
 // Where frames come from (ADR 0001 D12 ScreenSource). Two Wayland back ends:
 //   - wlr: ext-image-copy-capture-v1 straight from the compositor (wlroots 0.19+: labwc, sway, Wayfire); no prompt;
 //   - portal: xdg-desktop-portal ScreenCast + PipeWire (GNOME, KDE, and wlroots through xdg-desktop-portal-wlr); the
@@ -11,6 +13,14 @@
 #include <string>
 
 namespace hd::capture {
+
+// Whether frames show the mouse pointer. Off by default: after a click the pointer sits on what was clicked and
+// hides small controls (a star that filled in), and computer-use models learn from screenshots without one.
+// HD_CAPTURE_CURSOR=1 shows it.
+inline bool CaptureCursor() {
+    const char* v = std::getenv("HD_CAPTURE_CURSOR");
+    return v && v[0] == '1';
+}
 
 class ScreenSource {
 public:
