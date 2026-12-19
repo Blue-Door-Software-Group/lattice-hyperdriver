@@ -64,7 +64,7 @@ Backend to client:
 | type | fields | meaning |
 |---|---|---|
 | `welcome` | `protocol`, `width`, `height` (frame size to send), `fps` (capture rate), `grid` (1000: coordinates are 0-999 of the frame) | session accepted; sent again after a `geometry` change with the new frame size (the agent continues the user's task on the new screen) |
-| `action` | `id`, `name` (Qwen computer_use action), `params` {`coordinate`: [x, y] on the 0-999 grid, `text`, `keys`, `pixels`, `time`, `status`} | execute now, then `report` |
+| `action` | `id`, `name` (Qwen computer_use action), `params` {`coordinate`: [x, y] on the 0-999 grid, `text`, `keys`, `pixels`, `time`, `status`}, optional `frame` (the id of the frame the model decided on: the client drops a click whose spot changed since, reporting `dropped`) | execute now, then `report` |
 | `pending` | `id`, `name`, `params`, `reason` | an action held for confirmation (ADR D9): show it with the reason; execute it only if the user approves, then `report` it ("executed", or "refused" with reason "the user declined") |
 | `say` | `text`, `done`, `point` | narration / question for the overlay; streamed (done: final text). `point` (with the final text, optional): [x, y] on the 0-999 grid of the thing the sentence is about; the overlay marks it while the text shows (FR-C-61) |
 | `transcript` | `text`, `final` | what speech recognition heard so far (final: the utterance ended and went to the agent) |
