@@ -56,6 +56,7 @@ add_library(hd_core STATIC
   src/session/recorder.cpp
   src/media/frame_encoder.cpp
   src/session/client_session.cpp
+  src/session/frame_history.cpp
   src/audio/audio_source.cpp
   src/audio/mic_level.cpp
   src/audio/voice_gate.cpp)
@@ -95,6 +96,8 @@ set(HD_CLIENT ON)
 
 add_executable(policy_check tools/policy_check.cpp)
 target_link_libraries(policy_check PRIVATE hd_core)
+add_executable(frame_history_check tools/frame_history_check.cpp)
+target_link_libraries(frame_history_check PRIVATE hd_core)
 add_executable(mic_level_check tools/mic_level_check.cpp)
 target_link_libraries(mic_level_check PRIVATE hd_core)
 add_executable(voice_gate_check tools/voice_gate_check.cpp)

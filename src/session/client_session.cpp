@@ -22,6 +22,7 @@
 #include "net/quic.h"
 #include "protocol/protocol.h"
 #include "session/environment.h"
+#include "session/frame_history.h"
 #include "session/recorder.h"
 
 namespace hd {
@@ -36,6 +37,7 @@ struct ClientSession::Impl {
     std::unique_ptr<capture::ScreenSource> cap;
     input::InputSink sink;
     input::InputMonitor mon;
+    FrameHistory history;  // the frames sent (small): did the screen change under a click since the model looked?
     input::FocusedField field;  // what has the keyboard focus, told with each type result
     std::unique_ptr<media::FrameEncoder> enc;
     int W = 0, H = 0;
@@ -267,6 +269,7 @@ struct ClientSession::Impl {
             proto::Pack(fh, bytes.data());
             std::memcpy(bytes.data() + proto::FrameHeader::kSize, jpeg.data(), jpeg.size());
             ep->SendFrame(std::move(bytes));
+            history.Add(fh.frame_id, enc->Rgb().data(), W, H);
             last_send = Clock::now();
             rec.Frame(fh.frame_id, fh.t_capture_us, jpeg);
             auto& st = self->stats_;
@@ -306,6 +309,13 @@ struct ClientSession::Impl {
         if (name == "left_click" || name == "right_click" || name == "middle_click" || name == "double_click" ||
             name == "triple_click") {
             if (!need_xy()) return "refused";
+            // the screen changed under the click point since the frame the model decided on (a layout shift, a page
+            // still loading): clicking now would hit something else, so look again instead
+            if (history.ChangedAround(a.value("frame", uint64_t{0}), fx, fy)) {
+                *reason = "the screen changed where you were about to click since you last looked (the page was "
+                          "still loading or moving); look again before clicking";
+                return "dropped";
+            }
             sink.Move(fx, fy);
             std::this_thread::sleep_for(std::chrono::milliseconds(2));  // the pointer lands before the press
             const int b = name == "right_click" ? 1 : name == "middle_click" ? 2 : 0;
