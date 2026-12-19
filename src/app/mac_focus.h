@@ -11,5 +11,8 @@ void YieldKeyboardFocus();
 void ConfigureOverlay(unsigned long long native_view);
 // the badge and its cards: above other windows and full-screen apps, on every Space, and they take clicks
 void ConfigureControl(unsigned long long native_view);
+// keep macOS from napping the app (App Nap throttles the timers and networking of apps the user is not looking at;
+// the agent watches the screen in real time)
+void PreventAppNap();
 
 }  // namespace hd::mac

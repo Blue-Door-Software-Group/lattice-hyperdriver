@@ -8,6 +8,7 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFormLayout>
@@ -1695,6 +1696,22 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, OnSignal);
     }
     app.setApplicationName("hyperdriver");
+#ifdef __APPLE__
+    hd::mac::PreventAppNap();
+    if (!isatty(2)) {  // launched from Finder or open(1): keep the log (diagnostics; stderr goes nowhere otherwise)
+        const QString dir = QDir::homePath() + "/Library/Logs/Hyperdriver";
+        QDir().mkpath(dir);
+        if (std::freopen((dir + "/hyperdriver.log").toUtf8().constData(), "a", stderr)) setvbuf(stderr, nullptr, _IOLBF, 0);
+    }
+#endif
+    std::fprintf(stderr, "---- hyperdriver started %s (pid %d)\n",
+                 QDateTime::currentDateTime().toString(Qt::ISODate).toUtf8().constData(), static_cast<int>(getpid()));
+    QTimer heartbeat;  // when the log stops, the app stopped near then
+    QObject::connect(&heartbeat, &QTimer::timeout, &app, []() {
+        std::fprintf(stderr, "heartbeat %s\n", QDateTime::currentDateTime().toString(Qt::ISODate).toUtf8().constData());
+    });
+    heartbeat.start(60000);
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, []() { std::fprintf(stderr, "---- hyperdriver quitting\n"); });
     bool connect_now = false;
     QString first, overlay = "auto", audio_file;
     const QStringList args = app.arguments();

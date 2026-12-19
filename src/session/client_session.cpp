@@ -94,8 +94,10 @@ struct ClientSession::Impl {
             std::lock_guard<std::mutex> g(exec_mu);
             sink.ReleaseAll();  // nothing stays held while nobody can tell us to let go
         }
-        suspended = true;
-        reconnect_hold = true;
+        // a task in progress is held until the user says so after the reconnect; with none there is nothing to hold
+        held_task = busy || confirm_open;
+        suspended = held_task;
+        reconnect_hold = held_task;
         if (open) {  // the question is moot: the backend that asked is gone
             if (self->on_confirm) self->on_confirm(open->id, ActionPolicy::Describe(open->msg), "connection lost", false);
             open.reset();
@@ -109,11 +111,17 @@ struct ClientSession::Impl {
     void OnReconnected() {
         force_frame = true;
         SendHello();
+        rec.Event(Us(), "reconnected", {{"held", held_task}});
+        if (!held_task) {
+            Log("reconnected");
+            Status("watching");
+            return;
+        }
         ep->Send(json{{"type", "user"}, {"state", "override_start"}}.dump());  // the backend waits with us
-        rec.Event(Us(), "reconnected", json::object());
         Log("reconnected: the agent waits until you say carry on or give a new instruction");
         Status("paused");
     }
+    bool held_task = false;  // OnLost: a task was going on (control thread)
     std::atomic<int> new_w{0}, new_h{0};  // the frame size from that welcome (capture thread applies it)
     std::mutex mask_mu, mic_mu;
     std::unique_ptr<audio::AudioSource> mic;
@@ -170,6 +178,11 @@ struct ClientSession::Impl {
     };
     std::optional<Open> open;  // control thread only
     std::atomic<bool> confirm_open{false};  // open, for other threads
+    // the agent is on a task (the backend's state: acting / waiting / thinking / confirming, or words just sent):
+    // only then does the user's own mouse or keyboard take control from it. Idle or just listening, there is
+    // nothing to pause.
+    std::atomic<bool> busy{false};
+    std::atomic<bool> ui_hold{false};  // we held the agent for our own UI having the keyboard (override sent)
     std::deque<std::pair<json, bool>> queued;  // (message, is pending) arriving while a confirmation is open
     std::mutex answer_mu;
     std::optional<std::pair<uint64_t, bool>> answer;
@@ -526,12 +539,15 @@ struct ClientSession::Impl {
                     if (self->on_transcript) self->on_transcript(j.value("text", ""), j.value("final", false));
                     // a spoken instruction, like a typed one, hands control back (the backend kept the words)
                     if (j.value("final", false) && !j.value("text", std::string()).empty()) {
+                        busy = true;
                         reconnect_hold = false;  // a new instruction is the say-so after a reconnect too
                         HandBack("you spoke");
                     }
                     if (j.value("final", false)) rec.Event(Us(), "heard", {{"text", j.value("text", "")}});
                 } else if (t == "status") {
                     const std::string st = j.value("state", "");
+                    if (st != "paused")  // (paused is our own hold echoed: the task is still on)
+                        busy = st == "acting" || st == "waiting" || st == "thinking" || st == "confirming";
                     if (!suspended || st == "paused" || st == "stopped") Status(st);  // while we hold, we show paused
                     rec.Event(Us(), "status", {{"state", j.value("state", "")}, {"detail", j.value("detail", "")}});
                 } else if (t == "welcome") {  // after a geometry change: the frame size for the new screen
@@ -599,6 +615,7 @@ bool ClientSession::Start(std::string* err) {
     I.mon.on_input = [&I](Clock::time_point now, input::InputMonitor::Kind k) {
         using K = input::InputMonitor::Kind;
         if (I.suspended || I.killed) return;
+        if (!I.busy && !I.confirm_open) return;  // no task: the user is just using their computer
         if (k != K::kKey && I.pointer_over_ui) return;  // the user is using the panel, not the desktop
         if (k == K::kKey && I.ui_focused) return;        // typing into the panel (which already holds the agent)
         if (k == K::kMotion && now.time_since_epoch().count() < I.motion_grace_until) return;
@@ -855,8 +872,12 @@ void ClientSession::SetPolicy(PolicyConfig p) {
 void ClientSession::SetUiFocused(bool f) {
     Impl& I = *impl_;
     if (I.ui_focused.exchange(f) == f || !I.ep || I.killed) return;
-    // the user is in the client's own UI: the agent pauses as for an override (unless one is already going on)
+    // the user is in the client's own UI: the agent pauses as for an override (unless one is already going on).
+    // Without a task there is nothing to pause (Execute still refuses input actions while our UI has the keyboard).
     if (I.suspended) return;
+    if (f && !I.busy && !I.confirm_open) return;
+    if (!f && !I.ui_hold.exchange(false)) return;
+    if (f) I.ui_hold = true;
     I.ep->Send(json{{"type", "user"}, {"state", f ? "override_start" : "override_end"}}.dump());
     // say so: otherwise the panel reads "watching" while the agent is held
     I.Log(f ? "the agent waits while a Hyperdriver window has the keyboard" : "the agent has control again");
@@ -881,6 +902,7 @@ void ClientSession::SendText(const std::string& text) {
         std::lock_guard<std::mutex> g(impl_->text_mu);
         impl_->last_text = text;
     }
+    impl_->busy = true;  // a task starts (the backend's state follows)
     impl_->reconnect_hold = false;  // a new instruction is the say-so (and replaces the old task)
     impl_->rec.Event(impl_->Us(), "user_text", {{"text", text}});
     if (impl_->ep) impl_->ep->Send(json{{"type", "text"}, {"text", text}}.dump());

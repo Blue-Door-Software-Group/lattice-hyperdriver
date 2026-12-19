@@ -40,6 +40,14 @@ void ConfigureOverlay(unsigned long long native_view) {
     if ([w isKindOfClass:[NSPanel class]]) ((NSPanel*)w).hidesOnDeactivate = NO;
 }
 
+void PreventAppNap() {
+    static id activity = nil;
+    if (activity) return;
+    activity = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                          reason:@"Hyperdriver watches the screen in real time"];
+}
+
 void ConfigureControl(unsigned long long native_view) {
     NSView* v = (__bridge NSView*)reinterpret_cast<void*>(native_view);
     NSWindow* w = v.window;
